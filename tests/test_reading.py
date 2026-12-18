@@ -252,6 +252,41 @@ def test_no_reader_configured_is_code_only(monkeypatch):
     assert result[1]["brand_status"] == "not_named"
 
 
+def test_reader_instructions_forbid_generic_phrases():
+    instructions = reading.READER_INSTRUCTIONS.lower()
+    assert "proper names" in instructions
+    assert "never return generic phrases" in instructions
+    assert "emergency dentist" in instructions
+
+
+def test_generic_names_are_dropped_from_business_lists(monkeypatch):
+    answers = [{
+        "answer_id": "a1",
+        "text": ("For an emergency dentist in Clapham try Emergency Dentist, Best Dentists in Clapham, "
+                 "Local Dental Clinic, Smile Clinic, elleven Dental or Dr Jane Smith."),
+    }]
+    fake_nebius(monkeypatch, [{
+        "answer_id": "a1",
+        "businesses": ["Emergency Dentist", "Best Dentists in Clapham", "Local Dental Clinic",
+                       "Smile Clinic", "elleven Dental", "Dr Jane Smith"],
+        "brand_status": "not_named",
+    }])
+    result = read_answers(answers, brand="Bright Smile Dental", category="dentists", place="Clapham, London")
+    assert result[0]["businesses"] == ["Smile Clinic", "elleven Dental", "Dr Jane Smith"]
+
+
+def test_generic_names_kept_without_category():
+    # Without a category the code cannot tell what a generic phrase is; the prompt covers that case.
+    assert reading.is_generic_name("Smile Clinic", "dentists", "Clapham, London") is False
+    assert reading.is_generic_name("Emergency Dentist", "dentists", "Clapham, London") is True
+    assert reading.is_generic_name("dentists", "dentists", "Clapham, London") is True
+    assert reading.is_generic_name("Best Dentists in Clapham, London", "dentists", "Clapham, London") is True
+    assert reading.is_generic_name("Dental Clinic", "dentists", "Clapham, London") is True
+    assert reading.is_generic_name("Covent Garden Dental Spa", "dentists", "Clapham, London") is False
+    assert reading.is_generic_name("Dr Neesha Patel", "dentists", "Clapham, London") is False
+    assert reading.is_generic_name("", "dentists", "Clapham, London") is True
+
+
 def test_normalise():
     assert normalise("Acme Coffee Ltd.") == "acme coffee"
     assert normalise("ACME-COFFEE, Limited") == "acme coffee"

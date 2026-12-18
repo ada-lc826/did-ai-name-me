@@ -1,5 +1,7 @@
 .env
 .venv/
 __pycache__/
-reports/*.html
+# Real scans name real businesses: never commit reports. Only the fictional example is tracked.
+reports/*
 !reports/example.html
+!reports/example.json

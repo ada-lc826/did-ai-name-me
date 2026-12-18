@@ -31,7 +31,7 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 from geo.engines import ask_claude, ask_openai, ask_perplexity
-from geo.reading import brand_candidates, normalise, read_answers
+from geo.reading import brand_candidates, is_generic_name, normalise, read_answers
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -55,10 +55,12 @@ ENGINE_LABEL = {
 ENGINE_APP = {"openai": "OpenAI", "perplexity": "Perplexity", "claude": "Claude"}
 
 # Section 6.2: the first 3 counted questions (quick scan).
+# {category} is used exactly as the user typed it, as a plural noun ("dentists",
+# "nail salons"), so the questions read the way a person would ask them.
 QUESTIONS = [
     "What are the best {category} in {city}?",
-    "I'm looking for a {category} in {city}. Who would you recommend, and why?",
-    "Which {category} in {city} has the best reviews?",
+    "I'm looking for {category} in {city}. Who would you recommend, and why?",
+    "Which {category} in {city} have the best reviews?",
 ]
 
 
@@ -140,14 +142,25 @@ def ask_all(plan: list[dict], country: str, city: str) -> tuple[list[dict], int]
 HONORIFICS = {"dr", "mr", "mrs", "ms", "miss", "mx", "prof", "sir"}
 
 
-def _competitor_key(name: str) -> str:
+def competitor_key(name: str) -> str:
+    """Grouping key for competitor names: no titles, case, punctuation or legal suffix."""
     tokens = normalise(name).split()
     while len(tokens) > 1 and tokens[0] in HONORIFICS:
         tokens = tokens[1:]
     return " ".join(tokens)
 
 
-def summarise(records: list[dict], reading, brand: str, website: str | None) -> dict:
+def _most_common_spelling(counter: Counter, order: list[str]) -> str:
+    """The spelling seen most often; ties go to the one seen first."""
+    best = order[0]
+    for s in order[1:]:
+        if counter[s] > counter[best]:
+            best = s
+    return best
+
+
+def summarise(records: list[dict], reading, brand: str, website: str | None,
+              category: str | None = None, place: str | None = None) -> dict:
     by_id = {r["answer_id"]: r for r in records}
     read_by_id = {row["answer_id"]: row for row in reading}
 
@@ -178,32 +191,46 @@ def summarise(records: list[dict], reading, brand: str, website: str | None) -> 
             "errors": sum(1 for r in rs if r["status"] == "error"),
         }
 
-    # Competitors: names in the checked lists, grouped case-insensitively, brand excluded.
-    # Leading honorifics ("Dr", "Dr.", "Ms") are ignored when grouping, so the same person counts once.
+    # Competitors: names in the checked lists, grouped by competitor_key (titles, case,
+    # punctuation ignored), brand excluded. The display name is the most common spelling.
     candidates = brand_candidates(brand, [], website)
     comp_count: Counter[str] = Counter()
-    comp_display: dict[str, str] = {}
+    comp_spellings: dict[str, Counter] = {}
+    comp_order: dict[str, list[str]] = {}
     comp_engines: dict[str, set[str]] = {}
     for r in ok_records:
         seen_here: set[str] = set()
         for name in read_by_id[r["answer_id"]]["businesses"]:
-            key = _competitor_key(name)
+            display_name = " ".join(name.split())
+            if is_generic_name(display_name, category, place):
+                continue  # generic phrase like "Emergency Dentist"
+            key = competitor_key(display_name)
             if not key or key in seen_here:
                 continue
             seen_here.add(key)
             if any(f" {c} " in f" {key} " or f" {key} " in f" {c} " for c in candidates):
                 continue  # that's the brand itself
             comp_count[key] += 1
-            comp_display.setdefault(key, name)
+            spellings = comp_spellings.setdefault(key, Counter())
+            order = comp_order.setdefault(key, [])
+            if display_name not in spellings:
+                order.append(display_name)
+            spellings[display_name] += 1
             comp_engines.setdefault(key, set()).add(r["engine"])
     competitors = [
-        {"name": comp_display[k], "answers": c, "engines": sorted(comp_engines[k], key=ENGINES.index)}
+        {
+            "name": _most_common_spelling(comp_spellings[k], comp_order[k]),
+            "answers": c,
+            "engines": sorted(comp_engines[k], key=ENGINES.index),
+        }
         for k, c in sorted(comp_count.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
 
-    # Sources cited, grouped by domain.
+    # Sources cited, grouped by domain. Count = citations across answers (a URL counts once
+    # per answer); the link list keeps each URL only once per domain.
     domain_count: Counter[str] = Counter()
     domain_links: dict[str, list[dict]] = {}
+    domain_urls: dict[str, set[str]] = {}
     for r in ok_records:
         seen_urls: set[str] = set()
         for c in r["citations"]:
@@ -217,7 +244,10 @@ def summarise(records: list[dict], reading, brand: str, website: str | None) -> 
             if not dom:
                 continue
             domain_count[dom] += 1
-            domain_links.setdefault(dom, []).append({"url": url, "title": c.get("title"), "engine": r["engine"]})
+            urls = domain_urls.setdefault(dom, set())
+            if url not in urls:
+                urls.add(url)
+                domain_links.setdefault(dom, []).append({"url": url, "title": c.get("title"), "engine": r["engine"]})
     sources = [
         {"domain": d, "count": c, "links": domain_links[d]}
         for d, c in sorted(domain_count.items(), key=lambda kv: (-kv[1], kv[0]))
@@ -316,7 +346,8 @@ def render_html(run: dict) -> str:
     w("<head>")
     w('<meta charset="utf-8">')
     w('<meta name="viewport" content="width=device-width, initial-scale=1">')
-    w(f"<title>Did AI name {_esc(run['brand'])}? — quick scan</title>")
+    example_label = " — Example with fictional data" if run.get("example") else ""
+    w(f"<title>Did AI name {_esc(run['brand'])}? — quick scan{_esc(example_label)}</title>")
     w("""<style>
   :root {
     --bg: #faf9f6; --ink: #1b1b1b; --muted: #5f5c57; --line: #d9d5cd;
@@ -373,6 +404,8 @@ def render_html(run: dict) -> str:
   .method p { margin: 0 0 8px; }
   .method p:last-child { margin-bottom: 0; }
   .empty { color: var(--muted); font-style: italic; }
+  .example-banner { border: 2px solid var(--ink); background: var(--panel); padding: 10px 14px;
+    margin: 0 0 24px; font: 600 13px/1.5 ui-monospace, Consolas, monospace; letter-spacing: .02em; }
   footer { margin-top: 44px; padding-top: 12px; border-top: 1px solid var(--line);
     font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
   @media (max-width: 700px) { table.matrix, table.matrix thead, table.matrix tbody,
@@ -384,6 +417,10 @@ def render_html(run: dict) -> str:
 </style>""")
     w("</head>")
     w("<body><div class=\"page\">")
+
+    if run.get("example"):
+        w('<p class="example-banner">Example with fictional data. The brand, the clinics and the answers '
+          "below are made up for illustration; this was not a live scan.</p>")
 
     # Header
     w("<header>")
@@ -535,8 +572,9 @@ def render_html(run: dict) -> str:
           "Competitors are not listed.</p>")
     else:
         w(f"<p>Answers were read by {_esc(reading_meta['model'])} (mode: {_esc(reading_meta['mode'])}), which "
-          "extracts the business names it sees. Code then drops any name that does not appear in the answer text "
-          "and checks whether your brand is named.</p>")
+          "extracts the business names it sees. Code then drops any name that does not appear in the answer text, "
+          "drops generic phrases (such as \"emergency dentist\") that are not a specific business, and checks "
+          "whether your brand is named.</p>")
     w("<p>Only successful answers are counted. A quick scan is a small sample: "
       f"{_esc(stats['total_answers'])} answers. Results can change between runs.</p>")
     w("</div>")
@@ -553,7 +591,8 @@ def render_html(run: dict) -> str:
 # --------------------------------------------------------------------------- #
 
 def run_scan(brand: str, category: str, city: str, website: str | None = None,
-             country: str = "GB", reports_dir: Path | None = None) -> dict:
+             country: str = "GB", reports_dir: Path | None = None, slug: str | None = None,
+             example: bool = False) -> dict:
     reports_dir = reports_dir or (ROOT / "reports")
     started = time.perf_counter()
 
@@ -563,11 +602,12 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
     records, _ask_wall_ms = ask_all(plan, country, city)
 
     ok_records = [r for r in records if r["status"] == "ok"]
-    reading = read_answers(ok_records, brand, aliases=[], domain=website)
-    stats = summarise(records, reading, brand, website)
+    place = f"{city}, {country}"
+    reading = read_answers(ok_records, brand, aliases=[], domain=website, category=category, place=place)
+    stats = summarise(records, reading, brand, website, category=category, place=place)
 
     wall_ms = int(round((time.perf_counter() - started) * 1000))
-    slug = slugify(f"{brand} {city}")
+    slug = slug or slugify(f"{brand} {city}")
     html_path = reports_dir / f"{slug}.html"
     json_path = reports_dir / f"{slug}.json"
 
@@ -577,6 +617,7 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
         "city": city,
         "country": country,
         "website": website,
+        "example": example,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "wall_time_ms": wall_ms,
         "engines": {"used": used, "skipped": skipped, "runs_per_question": runs_per_question},
@@ -637,8 +678,10 @@ def print_summary(run: dict) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Quick scan: did AI name this business?")
     parser.add_argument("--brand", required=True)
-    parser.add_argument("--category", required=True)
-    parser.add_argument("--city", required=True)
+    parser.add_argument("--category", required=True,
+                        help='plural noun as a customer would type it, e.g. "dentists", "nail salons"')
+    parser.add_argument("--city", required=True,
+                        help='city or area, e.g. "London" or "Clapham, London"')
     parser.add_argument("--country", default="GB")
     parser.add_argument("--website", default=None, help="brand website or domain (used for matching and reading)")
     args = parser.parse_args(argv)
