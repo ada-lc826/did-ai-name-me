@@ -94,7 +94,7 @@ The report page has the headline "Named in X of N answers", a matrix of question
 
 ## How this was built
 
-Built on 16 Dec 2026 (the commits below landed on 18 Dec 2026). The core modules were written with Claude Code connected to Fireworks Nexus (Nexus Auto, open-weight models), one prompt per step, each followed by a run and a commit tagged `[built via Nexus]`:
+Project folder and step prompts set up 16 Dec 2026; all code written and committed on 18 Dec 2026. The core modules were written with Claude Code connected to Fireworks Nexus (Nexus Auto, open-weight models), one prompt per step, each followed by a run and a commit tagged `[built via Nexus]`:
 
 | Commit | What it added |
 |---|---|
@@ -105,11 +105,12 @@ Built on 16 Dec 2026 (the commits below landed on 18 Dec 2026). The core modules
 | `ecdbd92` | fix: plural questions, merged names, no generic names, dedup sources, ignore real reports |
 | `docs` commit | README with run steps, limits and disclosure |
 
-The same codebase is entered in **Merry Shipmas**, the **Imperial AI Agents Buildathon** and the **Fireworks Ultra-fast Buildathon**.
+The same codebase is entered in **Merry Shipmas** and the **Fireworks Ultra-fast Buildathon**.
 
 ## Disclosure
 
 - Idea and research drafted 13 Dec 2026.
-- Code started 16 Dec 2026.
-- AI tools used: Claude Code (via Fireworks Nexus, Nexus Auto) to write the code, and Claude Code in the Claude desktop app for review.
+- Project folder, `.env.example`, `.gitignore` and the step prompts in `NEXUS-PROMPTS.md` set up 16 Dec 2026.
+- All code written and committed 18 Dec 2026.
+- AI tools used: Claude Code (via Fireworks Nexus, Nexus Auto) to write the code, and Claude Code in the Claude desktop app to write the step prompts, review each step, run live checks and correct this README.
 - Models in the product: Claude API (with web search on), plus Perplexity, OpenAI and Nebius when their keys are set.
