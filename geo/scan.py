@@ -19,6 +19,7 @@ import argparse
 import concurrent.futures as cf
 import html
 import json
+import math
 import os
 import re
 import sys
@@ -32,6 +33,7 @@ from dotenv import load_dotenv
 
 from geo.engines import ask_claude, ask_openai, ask_perplexity
 from geo.reading import brand_candidates, is_generic_name, normalise, read_answers
+from geo.sitecheck import check_site, order_findings
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -253,6 +255,22 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
         for d, c in sorted(domain_count.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
 
+    # Section 6.5: Wilson 95% interval, only with at least 6 counted answers.
+    # The two runs on one question are related, so the report calls it a rough range.
+    wilson = None
+    if n_answers >= 6:
+        low, high = wilson_interval(len(named), n_answers)
+        wilson = {"low": round(low, 4), "high": round(high, 4)}
+
+    # Section 6.5: how many questions got different results across the two runs
+    # (only questions with at least two successful answers can be compared).
+    statuses_by_question: dict[int, list[str]] = {}
+    for r in ok_records:
+        statuses = statuses_by_question.setdefault(r["question_index"], [])
+        statuses.append(read_by_id[r["answer_id"]]["brand_status"])
+    compared = sum(1 for s in statuses_by_question.values() if len(s) >= 2)
+    changed = sum(1 for s in statuses_by_question.values() if len(s) >= 2 and len(set(s)) > 1)
+
     return {
         "named": len(named),
         "total_answers": n_answers,
@@ -262,9 +280,94 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
         "best_rank": best_rank,
         "timed_out": sum(1 for r in records if r["status"] == "timeout"),
         "errors": sum(1 for r in records if r["status"] == "error"),
+        "wilson": wilson,
+        "changed_questions": changed,
+        "compared_questions": compared,
         "by_engine": by_engine,
         "competitors": competitors,
         "sources": sources,
+    }
+
+
+def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    """Wilson score interval for k of n. 11 of 32 gives about 20%-52%."""
+    if n <= 0:
+        return (0.0, 0.0)
+    p = k / n
+    denom = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
+    return (max(0.0, centre - half), min(1.0, centre + half))
+
+
+# --------------------------------------------------------------------------- #
+# "Fix first" findings (section 6.6)
+# --------------------------------------------------------------------------- #
+
+def cited_elsewhere_finding(records: list[dict], reading, brand: str, website: str | None = None,
+                            top: int = 3, max_urls: int = 6) -> dict | None:
+    """Design rule 4: domains cited in answers that did NOT name the brand, top 3."""
+    read_by_id = {row["answer_id"]: row for row in reading}
+    ok = [r for r in records if r["status"] == "ok"]
+    not_named = [r for r in ok if read_by_id.get(r["answer_id"], {}).get("brand_status") != "named"]
+    if not not_named:
+        return None
+
+    domain_answers: dict[str, set[str]] = {}
+    domain_urls: dict[str, list[str]] = {}
+    for r in not_named:
+        seen_urls: set[str] = set()
+        for c in r["citations"]:
+            url = (c.get("url") or "").strip()
+            if not url or url in seen_urls or not re.match(r"^https?://", url, re.I):
+                continue
+            seen_urls.add(url)
+            dom = (urlparse(url).netloc or "").lower()
+            if dom.startswith("www."):
+                dom = dom[4:]
+            if not dom:
+                continue
+            domain_answers.setdefault(dom, set()).add(r["answer_id"])
+            urls = domain_urls.setdefault(dom, [])
+            if url not in urls:
+                urls.append(url)
+    if not domain_answers:
+        return None
+
+    ranked = sorted(domain_answers.items(), key=lambda kv: (-len(kv[1]), kv[0]))[:top]
+    evidence: list[str] = []
+    parts: list[str] = []
+    for dom, answers in ranked:
+        parts.append(f"{dom} ({len(answers)} of {len(not_named)} answers that did not name you)")
+        urls = domain_urls[dom]
+        evidence.append(f"{dom} — cited in {len(answers)} of {len(not_named)} answers that did not name you")
+        evidence.extend(urls[:max_urls])
+        if len(urls) > max_urls:
+            evidence.append(f"... and {len(urls) - max_urls} more from {dom}")
+    return {
+        "rule": "cited_elsewhere",
+        "text": (
+            "AI answers that did not name you often cited " + "; ".join(parts) + ". "
+            "Checking or updating your listing on these sites may help."
+        ),
+        "evidence": evidence,
+    }
+
+
+def build_fix_first(site_result: dict, records: list[dict], reading, brand: str,
+                    website: str | None) -> dict:
+    """Combine site findings and cited_elsewhere, in the design-doc order."""
+    checked = bool(site_result.get("checked"))
+    findings: list[dict] = []
+    if checked:
+        findings.extend(site_result.get("findings") or [])
+    cited = cited_elsewhere_finding(records, reading, brand, website)
+    if cited:
+        findings.append(cited)
+    return {
+        "checked": checked,
+        "reason": site_result.get("reason"),
+        "findings": order_findings(findings),
     }
 
 
@@ -406,6 +509,14 @@ def render_html(run: dict) -> str:
   .empty { color: var(--muted); font-style: italic; }
   .example-banner { border: 2px solid var(--ink); background: var(--panel); padding: 10px 14px;
     margin: 0 0 24px; font: 600 13px/1.5 ui-monospace, Consolas, monospace; letter-spacing: .02em; }
+  h3 { font-size: 15px; margin: 22px 0 8px; }
+  .finding { background: var(--panel); border: 1px solid var(--line); padding: 12px 14px; margin: 0 0 12px; }
+  .finding.first { border: 2px solid var(--ink); }
+  .finding p { margin: 0 0 8px; }
+  .finding .rule { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--muted); margin: 0 0 4px; }
+  .finding pre { margin: 6px 0 0; padding: 8px 10px; background: #f3f1ec; border: 1px solid var(--line);
+    font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
   footer { margin-top: 44px; padding-top: 12px; border-top: 1px solid var(--line);
     font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
   @media (max-width: 700px) { table.matrix, table.matrix thead, table.matrix tbody,
@@ -431,20 +542,70 @@ def render_html(run: dict) -> str:
     w("</header>")
 
     # Headline
+    n_named, n_total = stats["named"], stats["total_answers"]
     w("<section>")
     w('<p class="kicker">Result</p>')
-    w(f'<div class="headline"><span class="big">Named in {stats["named"]} of {stats["total_answers"]} answers</span>'
+    if n_named == 0:
+        headline = f"Not named in these {n_total} answers"
+    else:
+        headline = f"Named in {n_named} of {n_total} answers"
+    w(f'<div class="headline"><span class="big">{_esc(headline)}</span>'
       + (f'<span class="sub">best position #{stats["best_rank"]}</span>' if stats["best_rank"] else "")
       + "</div>")
-    w(f'<p class="note">Counted from {stats["total_answers"]} successful answers out of {stats["attempted"]} asked. '
+    wilson = stats.get("wilson")
+    if wilson:
+        lo, hi = round(wilson["low"] * 100), round(wilson["high"] * 100)
+        w(f'<p class="note">Rough range: {lo}%–{hi}% (95% Wilson interval for {n_named} of {n_total}). '
+          "The two answers to one question are related, so treat this as a rough range, not a precise figure.</p>")
+    w(f'<p class="note">Counted from {n_total} successful answers out of {stats["attempted"]} asked. '
       f'{stats["uncertain"]} uncertain (not counted). '
       f'{stats["timed_out"]} timed out, {stats["errors"]} failed.</p>')
+    compared = stats.get("compared_questions", 0)
+    if compared:
+        changed = stats.get("changed_questions", 0)
+        across = "the two runs" if run["engines"]["runs_per_question"] > 1 else "engines"
+        w(f'<p class="note">{changed} of {compared} questions got different results across {across}: '
+          "the same question can get a different answer each time.</p>")
     w('<ul class="facts">')
     for engine in used:
         s = stats["by_engine"].get(engine, {})
         w(f'<li><strong>{_esc(ENGINE_LABEL[engine])}</strong> · named {s.get("named", 0)} of {s.get("answered", 0)}'
           + (f' · best #{s["best_rank"]}' if s.get("best_rank") else "") + "</li>")
     w("</ul>")
+    w("</section>")
+
+    # Fix first (section 6.6): right after the headline result
+    ff = run.get("fix_first") or {"checked": False, "reason": "no website was given", "findings": []}
+    ff_findings = ff.get("findings") or []
+
+    def finding_block(f: dict, first: bool) -> None:
+        w(f'<div class="finding{" first" if first else ""}">')
+        w(f'<p class="rule">{_esc(f["rule"])}</p>')
+        w(f'<p>{_esc(f["text"])}</p>')
+        ev = f.get("evidence") or []
+        if ev:
+            w("<pre>" + _esc("\n".join(str(x) for x in ev)) + "</pre>")
+        w("</div>")
+
+    w("<section>")
+    w("<h2>Fix first</h2>")
+    if not ff.get("checked"):
+        w(f'<p class="note">We did not check your website: {_esc(ff.get("reason") or "it could not be fetched")}. '
+          "The finding below comes from the scan itself.</p>")
+    if ff_findings:
+        finding_block(ff_findings[0], first=True)
+        rest = ff_findings[1:]
+        if rest:
+            w("<h3>Also worth checking</h3>")
+            for f in rest:
+                finding_block(f, first=False)
+    elif ff.get("checked"):
+        w('<p class="empty">No obvious problems found on your website from these checks, '
+          "and no directory stood out in answers that did not name you.</p>")
+    else:
+        w('<p class="empty">Nothing to suggest from the scan itself.</p>')
+    w('<p class="note">These are suggestions based on what we could detect. They may help; '
+      "we cannot promise they will change how AI answers describe you.</p>")
     w("</section>")
 
     # Matrix
@@ -599,12 +760,28 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
     used, skipped = available_engines()
     plan = build_plan(used, category, city)
     runs_per_question = 2 if len(used) == 1 else 1
-    records, _ask_wall_ms = ask_all(plan, country, city)
+
+    # The site check runs in its own thread alongside the engine calls, so it adds no
+    # wall time while the engines are waiting. It is still bounded by the same 15 s limit.
+    site_exec = cf.ThreadPoolExecutor(max_workers=1)
+    site_future = site_exec.submit(check_site, website, category, city)
+    try:
+        records, _ask_wall_ms = ask_all(plan, country, city)
+        remaining = max(0.05, HARD_LIMIT_S - (time.perf_counter() - started))
+        try:
+            site_result = site_future.result(timeout=remaining)
+        except cf.TimeoutError:
+            site_result = {"checked": False, "reason": "the website check timed out", "findings": []}
+        except Exception as exc:  # noqa: BLE001 — a site check must never break the scan
+            site_result = {"checked": False, "reason": f"the website check failed ({type(exc).__name__})", "findings": []}
+    finally:
+        site_exec.shutdown(wait=False, cancel_futures=True)
 
     ok_records = [r for r in records if r["status"] == "ok"]
     place = f"{city}, {country}"
     reading = read_answers(ok_records, brand, aliases=[], domain=website, category=category, place=place)
     stats = summarise(records, reading, brand, website, category=category, place=place)
+    fix_first = build_fix_first(site_result, records, reading, brand, website)
 
     wall_ms = int(round((time.perf_counter() - started) * 1000))
     slug = slug or slugify(f"{brand} {city}")
@@ -627,6 +804,7 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
         "results": list(reading),
         "reading": reading.meta(),
         "stats": stats,
+        "fix_first": fix_first,
         "files": {"html": f"reports/{slug}.html", "json": f"reports/{slug}.json"},
     }
 
@@ -654,9 +832,28 @@ def print_summary(run: dict) -> None:
         print(f"Reader:  code only ({r.get('error') or 'no reader configured'})")
 
     print()
-    print(f"Named in {s['named']} of {s['total_answers']} answers")
+    if s["named"] == 0:
+        print(f"Not named in these {s['total_answers']} answers")
+    else:
+        print(f"Named in {s['named']} of {s['total_answers']} answers")
+    if s.get("wilson"):
+        lo, hi = round(s["wilson"]["low"] * 100), round(s["wilson"]["high"] * 100)
+        print(f"Rough range: {lo}%–{hi}% (95% Wilson interval; rough because the two answers to one question are related)")
     print(f"Uncertain: {s['uncertain']} (not counted)   Timed out: {s['timed_out']}   Errors: {s['errors']}")
+    if s.get("compared_questions"):
+        across = "the two runs" if run["engines"]["runs_per_question"] > 1 else "engines"
+        print(f"Different results across {across}: {s['changed_questions']} of {s['compared_questions']} questions")
     print(f"Best rank: {('#' + str(s['best_rank'])) if s['best_rank'] else 'none'}")
+    ff = run.get("fix_first") or {"checked": False, "reason": "no website was given", "findings": []}
+    if not ff.get("checked"):
+        print(f"Website: not checked ({ff.get('reason')})")
+    ff_findings = ff.get("findings") or []
+    if ff_findings:
+        print(f"Fix first: [{ff_findings[0]['rule']}] {ff_findings[0]['text']}")
+        for f in ff_findings[1:]:
+            print(f"Also worth checking: [{f['rule']}] {f['text']}")
+    else:
+        print("Fix first: nothing obvious found.")
     print("By engine:")
     for engine, e in s["by_engine"].items():
         print(f"  {engine:<10} asked {e['asked']}, answered {e['answered']}, named {e['named']}, "

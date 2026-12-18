@@ -121,6 +121,55 @@ def test_sources_dedupe_urls_within_domain():
     assert doctify["count"] == 4  # citations across answers: a1 once, a2 twice, a3 once
 
 
+def _fake_scan(monkeypatch, tmp_path, *, website, named_status="not_named", site_result=None):
+    import geo.scan as scan
+
+    def fake_engine(question, country, city, timeout_s=12):
+        return {"engine": "claude", "model": "claude-haiku-5-5", "status": "ok",
+                "text": "Clinic A is good. See example.", "latency_ms": 10,
+                "citations": [{"url": "https://dir.example/clinic-a", "title": "A"}]}
+
+    def fake_read(answers, brand, aliases=None, *, domain=None, category=None, place=None):
+        rows = [(a["answer_id"], ["Clinic A"], named_status, 1 if named_status == "named" else None) for a in answers]
+        return reading_of(rows)
+
+    monkeypatch.setattr(scan, "available_engines", lambda: (["claude"], ["openai", "perplexity"]))
+    monkeypatch.setattr(scan, "ENGINE_FUNCS", {**scan.ENGINE_FUNCS, "claude": fake_engine})
+    monkeypatch.setattr(scan, "read_answers", fake_read)
+    if site_result is None:
+        site_result = {"checked": True, "reason": None, "findings": [
+            {"rule": "robots_blocked", "text": "Allowing the bot may help.",
+             "evidence": ["User-agent: OAI-SearchBot", "Disallow: /", "<script>alert(1)</script>"]},
+        ]}
+    monkeypatch.setattr(scan, "check_site", lambda w, c, ci: site_result)
+    return scan.run_scan("Bright Smile Dental", "dentists", "Clapham, London", website=website,
+                         reports_dir=tmp_path, slug="t")
+
+
+def test_report_has_fix_first_rough_range_and_zero_wording(monkeypatch, tmp_path):
+    run = _fake_scan(monkeypatch, tmp_path, website="https://brightsmile.example")
+    html = (tmp_path / "t.html").read_text(encoding="utf-8")
+    assert "Not named in these 6 answers" in html
+    assert "Named in 0 of 6 answers" not in html
+    assert "Rough range:" in html  # 6 counted answers
+    assert "got different results across the two runs" in html
+    i_result, i_fix, i_matrix = html.index("Result</p>"), html.index("<h2>Fix first</h2>"), html.index("Answers by question and engine")
+    assert i_result < i_fix < i_matrix  # Fix first right after the headline result
+    assert "Also worth checking" in html  # cited_elsewhere follows robots_blocked
+    assert "<script>alert(1)</script>" not in html and "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert [f["rule"] for f in run["fix_first"]["findings"]] == ["robots_blocked", "cited_elsewhere"]
+
+
+def test_report_without_website_says_not_checked_and_uses_cited_elsewhere(monkeypatch, tmp_path):
+    run = _fake_scan(monkeypatch, tmp_path, website=None, site_result={"checked": False,
+                                                                      "reason": "no website was given", "findings": []})
+    html = (tmp_path / "t.html").read_text(encoding="utf-8")
+    assert "We did not check your website" in html
+    assert run["fix_first"]["checked"] is False
+    assert [f["rule"] for f in run["fix_first"]["findings"]] == ["cited_elsewhere"]
+    assert "dir.example" in run["fix_first"]["findings"][0]["text"]
+
+
 def test_timed_out_answers_are_not_counted():
     records = [
         record("a1", "claude", status="ok"),

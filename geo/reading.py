@@ -97,7 +97,7 @@ CATEGORY_RELATED = {
 }
 
 
-def _category_words(category: str | None) -> set[str]:
+def category_words(category: str | None) -> set[str]:
     words: set[str] = set()
     for tok in normalise(category or "").split():
         forms = {tok}
@@ -126,7 +126,7 @@ def is_generic_name(name: str, category: str | None = None, place: str | None = 
     # A single-letter word ("Clinic A", "Plan B") is a label, so the name is specific.
     if any(len(t) == 1 and t.isalpha() for t in tokens):
         return False
-    allowed = set(GENERIC_DESCRIPTORS) | _category_words(category)
+    allowed = set(GENERIC_DESCRIPTORS) | category_words(category)
     allowed |= set(normalise(place or "").split())
     return all(t in allowed for t in tokens)
 

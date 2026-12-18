@@ -5,8 +5,8 @@
   "country": "GB",
   "website": "https://brightsmile.example",
   "example": true,
-  "generated_at": "2026-12-18T23:03:44+00:00",
-  "wall_time_ms": 4,
+  "generated_at": "2026-12-18T23:14:05+00:00",
+  "wall_time_ms": 5,
   "engines": {
     "used": [
       "openai",
@@ -215,6 +215,9 @@
     "best_rank": 1,
     "timed_out": 1,
     "errors": 0,
+    "wilson": null,
+    "changed_questions": 2,
+    "compared_questions": 2,
     "by_engine": {
       "openai": {
         "asked": 3,
@@ -288,6 +291,40 @@
             "title": "Top clinics in Clapham",
             "engine": "openai"
           }
+        ]
+      }
+    ]
+  },
+  "fix_first": {
+    "checked": true,
+    "reason": null,
+    "findings": [
+      {
+        "rule": "robots_blocked",
+        "text": "Your robots.txt blocks OAI-SearchBot from crawling the site. Allowing OAI-SearchBot (and keeping OAI-SearchBot, PerplexityBot and Claude-SearchBot allowed) may help AI search engines read your pages. GPTBot rules do not matter here.",
+        "evidence": [
+          "--- OAI-SearchBot ---",
+          "User-agent: OAI-SearchBot",
+          "Disallow: /"
+        ]
+      },
+      {
+        "rule": "cited_elsewhere",
+        "text": "AI answers that did not name you often cited directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing on these sites may help.",
+        "evidence": [
+          "directory.example — cited in 3 of 3 answers that did not name you",
+          "https://directory.example/clinic-a",
+          "https://directory.example/clinic-c",
+          "reviews.example — cited in 3 of 3 answers that did not name you",
+          "https://reviews.example/top-clinics-clapham"
+        ]
+      },
+      {
+        "rule": "no_structured_data",
+        "text": "No LocalBusiness, Organization or Product structured data (JSON-LD) was found on your homepage. Adding JSON-LD that describes your business may help search engines and AI systems understand it.",
+        "evidence": [
+          "No JSON-LD blocks found on the homepage.",
+          "Wanted one of: LocalBusiness (or a subtype such as Dentist), Organization, Product"
         ]
       }
     ]

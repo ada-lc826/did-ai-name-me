@@ -106,12 +106,48 @@ def fake_read_answers(answers, brand, aliases=None, *, domain=None, category=Non
     return reading
 
 
+def fake_check_site(website, category, city):
+    """Fake site check: fictional robots.txt blocking one search bot, no JSON-LD."""
+    return {
+        "checked": True,
+        "reason": None,
+        "findings": [
+            {
+                "rule": "robots_blocked",
+                "text": (
+                    "Your robots.txt blocks OAI-SearchBot from crawling the site. Allowing OAI-SearchBot "
+                    "(and keeping OAI-SearchBot, PerplexityBot and Claude-SearchBot allowed) may help AI "
+                    "search engines read your pages. GPTBot rules do not matter here."
+                ),
+                "evidence": [
+                    "--- OAI-SearchBot ---",
+                    "User-agent: OAI-SearchBot",
+                    "Disallow: /",
+                ],
+            },
+            {
+                "rule": "no_structured_data",
+                "text": (
+                    "No LocalBusiness, Organization or Product structured data (JSON-LD) was found on your "
+                    "homepage. Adding JSON-LD that describes your business may help search engines and AI "
+                    "systems understand it."
+                ),
+                "evidence": [
+                    "No JSON-LD blocks found on the homepage.",
+                    "Wanted one of: LocalBusiness (or a subtype such as Dentist), Organization, Product",
+                ],
+            },
+        ],
+    }
+
+
 def main() -> int:
     # Patch everything that would touch the network or the real .env.
     scan.available_engines = lambda: (["openai", "perplexity"], ["claude"])
     scan.ENGINE_FUNCS["openai"] = fake_ask_openai
     scan.ENGINE_FUNCS["perplexity"] = fake_ask_perplexity
     scan.read_answers = fake_read_answers
+    scan.check_site = fake_check_site
 
     run = scan.run_scan(BRAND, CATEGORY, CITY, website=WEBSITE, country=COUNTRY,
                         reports_dir=ROOT / "reports", slug="example", example=True)
