@@ -170,6 +170,50 @@ def test_report_without_website_says_not_checked_and_uses_cited_elsewhere(monkey
     assert "dir.example" in run["fix_first"]["findings"][0]["text"]
 
 
+def test_cited_directory_is_not_counted_as_competitor():
+    records = [
+        record("a1", "claude", citations=[{"url": "https://www.doctify.com/uk/dentist/a", "title": "A"}]),
+        record("a2", "claude", citations=[{"url": "https://uk.trustpilot.com/review/x", "title": "X"}]),
+    ]
+    reading = reading_of([
+        ("a1", ["Doctify", "Trustpilot", "Clinic A"], "not_named", None),
+        ("a2", ["Doctify Ltd", "Yelp", "Clinic B"], "not_named", None),
+    ])
+    stats = summarise(records, reading, brand="Bright Smile Dental", website=None,
+                      category="dentists", place="Clapham, London")
+    names = [c["name"] for c in stats["competitors"]]
+    # Doctify (doctify.com) and Trustpilot (trustpilot.com) were cited in this scan: not competitors.
+    # Yelp was not cited in this scan, so it stays.
+    assert names == ["Clinic A", "Clinic B", "Yelp"]
+    assert stats["competitors"][-1]["answers"] == 1
+
+
+def test_registrable_domain_name():
+    from geo.scan import registrable_domain_name
+
+    assert registrable_domain_name("www.doctify.com") == "doctify"
+    assert registrable_domain_name("uk.trustpilot.com") == "trustpilot"
+    assert registrable_domain_name("yelp.com:443") == "yelp"
+    assert registrable_domain_name("blue-door.co.uk") == "blue door"
+    assert registrable_domain_name("directory.example") == "directory"
+
+
+def test_competitor_variants_with_place_words_merge_and_show_shorter_name():
+    records = [record("a1", "claude"), record("a2", "claude"), record("a3", "claude")]
+    reading = reading_of([
+        ("a1", ["Together Dental Clapham", "Clinic A"], "not_named", None),
+        ("a2", ["Together Dental", "Together Dental Clapham"], "not_named", None),  # same answer: counted once
+        ("a3", ["Together Dental London", "Clinic A"], "not_named", None),
+    ])
+    stats = summarise(records, reading, brand="Bright Smile Dental", website=None,
+                      category="dentists", place="Clapham, London")
+    together = [c for c in stats["competitors"] if "together" in c["name"].lower()]
+    assert len(together) == 1
+    assert together[0]["name"] == "Together Dental"  # shorter name shown
+    assert together[0]["answers"] == 3
+    assert stats["competitors"][0]["name"] == "Together Dental"
+
+
 def test_timed_out_answers_are_not_counted():
     records = [
         record("a1", "claude", status="ok"),

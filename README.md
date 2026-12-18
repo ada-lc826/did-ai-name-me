@@ -39,6 +39,15 @@ Run the tests with:
 uv run pytest
 ```
 
+### Local web page
+
+```bash
+uv run python -m geo.web            # http://127.0.0.1:8000
+uv run python -m geo.web --port 8080
+```
+
+A small local page (standard library only) with a form for business name, what you do, city or area and an optional website. Submitting it runs the same quick scan and shows the report page directly; `/example` serves the fictional example report. It listens on 127.0.0.1 only, runs one scan at a time and allows at most 10 scans per server start to protect the API budget.
+
 ### Keys and settings (`.env`)
 
 | Variable | Used for | Notes |
@@ -67,7 +76,11 @@ Reader:  Claude claude-haiku-5-5 (1200 ms)
 
 Named in 2 of 5 answers
 Uncertain: 1 (not counted)   Timed out: 1   Errors: 0
+Different results across engines: 2 of 2 questions
 Best rank: #1
+Fix first: [robots_blocked] Your robots.txt blocks OAI-SearchBot from crawling the site. Allowing OAI-SearchBot (and keeping OAI-SearchBot, PerplexityBot and Claude-SearchBot allowed) may help AI search engines read your pages. GPTBot rules do not matter here.
+Also worth checking: [cited_elsewhere] AI answers that did not name you often cited directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing on these sites may help.
+Also worth checking: [no_structured_data] No LocalBusiness, Organization or Product structured data (JSON-LD) was found on your homepage. Adding JSON-LD that describes your business may help search engines and AI systems understand it.
 By engine:
   openai     asked 3, answered 3, named 2, uncertain 0, not named 1, best rank #1, timed out 0, errors 0
   perplexity asked 3, answered 2, named 0, uncertain 1, not named 1, best rank none, timed out 1, errors 0
@@ -81,7 +94,19 @@ Report: reports/example.html
 Raw run: reports/example.json
 ```
 
-The report page has the headline "Named in X of N answers", a matrix of questions (rows) by engines (columns) where each cell says Named #k / Not named / Uncertain / No answer and opens to the full answer with clickable citations, "Named instead of you", "Sources cited by domain", the Nebius badge only when Nebius did the reading, and a method note naming the engines actually used.
+The report page has the headline "Named in X of N answers" (or "Not named in these N answers" when nobody named you), a rough range (95% Wilson interval) once there are at least 6 counted answers, a line on how many questions got different results across the two runs, a "Fix first" section, a matrix of questions (rows) by engines (columns) where each cell says Named #k / Not named / Uncertain / No answer and opens to the full answer with clickable citations, "Named instead of you", "Sources cited by domain", the Nebius badge only when Nebius did the reading, and a method note naming the engines actually used.
+
+### "Fix first" checks
+
+If you give a website, the scan also fetches your homepage and `/robots.txt` in parallel with the AI calls (with SSRF guards, a 4 s timeout and a 1 MB cap) and lists what to fix first, with the evidence for each finding. Findings are ordered, the first one is "Fix first" and the rest go under "Also worth checking":
+
+1. `robots_blocked` — `robots.txt` blocks `/` for OAI-SearchBot, PerplexityBot or Claude-SearchBot (also via `User-agent: *` when a bot has no group of its own). A GPTBot-only block is not flagged: it is mainly a training crawler.
+2. `thin_html` — the homepage has under about 100 words of visible text (scripts and styles stripped), which often means the content is rendered by JavaScript.
+3. `no_what_where` — the homepage text mentions neither your category (singular or plural) nor the city/area.
+4. `cited_elsewhere` — domains cited in answers that did not name you, top 3, with the URLs as evidence. This one comes from the scan itself and is also used when no website is given or it cannot be fetched (the report then says "We did not check your website").
+5. `no_structured_data` — no JSON-LD with `LocalBusiness` (or a subtype such as `Dentist`), `Organization` or `Product`.
+
+Each finding says what "may help"; nothing promises a ranking change.
 
 ## Limitations
 
@@ -103,9 +128,12 @@ Project folder and step prompts set up 16 Dec 2026; all code written and committ
 | `ecd647c` | feat: answer reading with code checks |
 | `96a4718` | feat: quick scan and evidence report page |
 | `ecdbd92` | fix: plural questions, merged names, no generic names, dedup sources, ignore real reports |
-| `docs` commit | README with run steps, limits and disclosure |
+| `e98313e` | docs: README with run steps, limits and disclosure |
+| `58f5c88` | docs: correct build dates, tools and events in README |
+| `618a3a9` | feat: fix-first site checks with SSRF guards, rough range |
+| this commit | feat: local web page, directory and area-name fixes, README update |
 
-The same codebase is entered in **Merry Shipmas** and the **Fireworks Ultra-fast Buildathon**.
+The same codebase is entered in the **Fireworks Ultra-fast Buildathon**.
 
 ## Disclosure
 

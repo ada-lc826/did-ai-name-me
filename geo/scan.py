@@ -152,13 +152,55 @@ def competitor_key(name: str) -> str:
     return " ".join(tokens)
 
 
-def _most_common_spelling(counter: Counter, order: list[str]) -> str:
-    """The spelling seen most often; ties go to the one seen first."""
-    best = order[0]
-    for s in order[1:]:
-        if counter[s] > counter[best]:
-            best = s
-    return best
+def _display_spelling(counter: Counter, order: list[str]) -> str:
+    """Shortest spelling (fewest words); ties go to the most common, then the first seen."""
+    first = {s: i for i, s in enumerate(order)}
+    return min(order, key=lambda s: (len(s.split()), -counter[s], first[s]))
+
+
+SECOND_LEVEL_LABELS = {"co", "com", "org", "net", "gov", "ac", "edu", "me", "ltd", "plc"}
+
+
+def registrable_domain_name(host: str) -> str:
+    """Normalised registrable name of a host: doctify.com -> "doctify", uk.yelp.com -> "yelp"."""
+    host = (host or "").lower().split(":", 1)[0].strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    labels = [l for l in host.split(".") if l]
+    if not labels:
+        return ""
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL_LABELS:
+        name = labels[-3]
+    elif len(labels) >= 2:
+        name = labels[-2]
+    else:
+        name = labels[0]
+    return normalise(name)
+
+
+def cited_directory_names(records: list[dict]) -> set[str]:
+    """Registrable names of every source domain cited in the successful answers."""
+    names: set[str] = set()
+    for r in records:
+        if r.get("status") != "ok":
+            continue
+        for c in r.get("citations") or []:
+            url = (c.get("url") or "").strip()
+            if not re.match(r"^https?://", url, re.I):
+                continue
+            name = registrable_domain_name(urlparse(url).netloc)
+            if name:
+                names.add(name)
+    return names
+
+
+def canonical_competitor_key(key: str, place_words: set[str]) -> str:
+    """Drop place/area words from a competitor key: "together dental clapham" -> "together dental"."""
+    if not place_words:
+        return key
+    tokens = key.split()
+    kept = [t for t in tokens if t not in place_words]
+    return " ".join(kept) if kept else key
 
 
 def summarise(records: list[dict], reading, brand: str, website: str | None,
@@ -194,8 +236,12 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
         }
 
     # Competitors: names in the checked lists, grouped by competitor_key (titles, case,
-    # punctuation ignored), brand excluded. The display name is the most common spelling.
+    # punctuation ignored) and with place/area words dropped ("Together Dental Clapham" and
+    # "Together Dental" are one competitor). Brand excluded, and cited directories
+    # (Doctify, Yelp, Trustpilot ...) are not competitors. Display the shortest spelling.
     candidates = brand_candidates(brand, [], website)
+    place_words = set(normalise(place or "").split())
+    directory_names = cited_directory_names(ok_records)
     comp_count: Counter[str] = Counter()
     comp_spellings: dict[str, Counter] = {}
     comp_order: dict[str, list[str]] = {}
@@ -207,11 +253,16 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
             if is_generic_name(display_name, category, place):
                 continue  # generic phrase like "Emergency Dentist"
             key = competitor_key(display_name)
-            if not key or key in seen_here:
+            if not key:
                 continue
-            seen_here.add(key)
+            key = canonical_competitor_key(key, place_words)
             if any(f" {c} " in f" {key} " or f" {key} " in f" {c} " for c in candidates):
                 continue  # that's the brand itself
+            if normalise(display_name) in directory_names or key in directory_names:
+                continue  # a cited directory, not a competitor
+            if key in seen_here:
+                continue
+            seen_here.add(key)
             comp_count[key] += 1
             spellings = comp_spellings.setdefault(key, Counter())
             order = comp_order.setdefault(key, [])
@@ -221,7 +272,7 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
             comp_engines.setdefault(key, set()).add(r["engine"])
     competitors = [
         {
-            "name": _most_common_spelling(comp_spellings[k], comp_order[k]),
+            "name": _display_spelling(comp_spellings[k], comp_order[k]),
             "answers": c,
             "engines": sorted(comp_engines[k], key=ENGINES.index),
         }
