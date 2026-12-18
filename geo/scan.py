@@ -1,0 +1,652 @@
+"""Quick scan: ask the first 3 counted questions, read the answers, write a report.
+
+Usage:
+    uv run python -m geo.scan --brand "Crescent Lodge Dental" --category "dentist" --city "London" --website https://...
+
+What it does (design doc sections 6.1-6.5):
+  - Questions: the first 3 counted questions from 6.2, unchanged, no "list names" wording.
+  - Engines: every engine whose key is configured. If only one engine is available,
+    each question is asked twice (run_index 0 and 1) so the scan still has 6 answers.
+  - All calls run in parallel under one hard 15 s limit; whatever came back is used.
+  - Answers are read with geo.reading.read_answers (model extracts, code checks).
+  - Only successful answers are counted.
+  - Writes reports/<slug>.html (static, all text escaped) and reports/<slug>.json (raw run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures as cf
+import html
+import json
+import os
+import re
+import sys
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+from dotenv import load_dotenv
+
+from geo.engines import ask_claude, ask_openai, ask_perplexity
+from geo.reading import brand_candidates, normalise, read_answers
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+
+HARD_LIMIT_S = 15.0
+ENGINE_TIMEOUT_S = 12.0
+
+# Order used everywhere a list of engines is shown.
+ENGINES = ["openai", "perplexity", "claude"]
+ENGINE_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "perplexity": "PERPLEXITY_API_KEY",
+    "claude": "CLAUDE_SCAN_API_KEY",
+}
+ENGINE_FUNCS = {"openai": ask_openai, "perplexity": ask_perplexity, "claude": ask_claude}
+ENGINE_LABEL = {
+    "openai": "OpenAI web search (API)",
+    "perplexity": "Perplexity API",
+    "claude": "Claude API",
+}
+ENGINE_APP = {"openai": "OpenAI", "perplexity": "Perplexity", "claude": "Claude"}
+
+# Section 6.2: the first 3 counted questions (quick scan).
+QUESTIONS = [
+    "What are the best {category} in {city}?",
+    "I'm looking for a {category} in {city}. Who would you recommend, and why?",
+    "Which {category} in {city} has the best reviews?",
+]
+
+
+# --------------------------------------------------------------------------- #
+# Asking
+# --------------------------------------------------------------------------- #
+
+def available_engines() -> tuple[list[str], list[str]]:
+    avail, missing = [], []
+    for e in ENGINES:
+        if (os.getenv(ENGINE_KEYS[e]) or "").strip():
+            avail.append(e)
+        else:
+            missing.append(e)
+    return avail, missing
+
+
+def build_plan(engines: list[str], category: str, city: str) -> list[dict]:
+    runs = [0, 1] if len(engines) == 1 else [0]
+    plan = []
+    for q_idx, template in enumerate(QUESTIONS, start=1):
+        question = template.format(category=category, city=city)
+        for engine in engines:
+            for run_index in runs:
+                plan.append({
+                    "answer_id": f"q{q_idx}-{engine}-r{run_index}",
+                    "question_index": q_idx,
+                    "question": question,
+                    "engine": engine,
+                    "run_index": run_index,
+                })
+    return plan
+
+
+def ask_all(plan: list[dict], country: str, city: str) -> tuple[list[dict], int]:
+    """Ask every task in parallel. Returns (records in plan order, wall time ms)."""
+    start = time.perf_counter()
+    deadline = start + HARD_LIMIT_S
+
+    def run(task: dict) -> dict:
+        fn = ENGINE_FUNCS[task["engine"]]
+        return fn(task["question"], country, city, timeout_s=ENGINE_TIMEOUT_S)
+
+    executor = cf.ThreadPoolExecutor(max_workers=max(1, len(plan)))
+    futures = {executor.submit(run, task): task for task in plan}
+    done, pending = cf.wait(futures, timeout=max(0.0, deadline - time.perf_counter()))
+    elapsed_ms = int(round((time.perf_counter() - start) * 1000))
+
+    records: list[dict] = []
+    for task in plan:
+        fut = next((f for f, t in futures.items() if t is task), None)
+        base = {**task, "status": "timeout", "model": None, "text": "", "citations": [],
+                "latency_ms": elapsed_ms, "reason": "overall 15 s limit"}
+        if fut is not None and fut in done:
+            try:
+                res = fut.result()
+                base.update({
+                    "status": res.get("status", "error"),
+                    "model": res.get("model"),
+                    "text": res.get("text") or "",
+                    "citations": res.get("citations") or [],
+                    "latency_ms": res.get("latency_ms", 0),
+                    "reason": res.get("reason"),
+                })
+                if "web_search_requests" in res:
+                    base["web_search_requests"] = res["web_search_requests"]
+            except Exception as exc:  # noqa: BLE001
+                base.update({"status": "error", "reason": f"{type(exc).__name__}: {exc}"})
+        records.append(base)
+
+    executor.shutdown(wait=False, cancel_futures=True)
+    return records, elapsed_ms
+
+
+# --------------------------------------------------------------------------- #
+# Counting
+# --------------------------------------------------------------------------- #
+
+HONORIFICS = {"dr", "mr", "mrs", "ms", "miss", "mx", "prof", "sir"}
+
+
+def _competitor_key(name: str) -> str:
+    tokens = normalise(name).split()
+    while len(tokens) > 1 and tokens[0] in HONORIFICS:
+        tokens = tokens[1:]
+    return " ".join(tokens)
+
+
+def summarise(records: list[dict], reading, brand: str, website: str | None) -> dict:
+    by_id = {r["answer_id"]: r for r in records}
+    read_by_id = {row["answer_id"]: row for row in reading}
+
+    ok_records = [r for r in records if r["status"] == "ok"]
+    n_answers = len(ok_records)
+    named = [r for r in ok_records if read_by_id.get(r["answer_id"], {}).get("brand_status") == "named"]
+    uncertain = [r for r in ok_records if read_by_id.get(r["answer_id"], {}).get("brand_status") == "uncertain"]
+    ranks = [read_by_id[r["answer_id"]]["brand_rank"] for r in named
+             if read_by_id[r["answer_id"]].get("brand_rank") is not None]
+    best_rank = min(ranks) if ranks else None
+
+    engines_present = sorted({r["engine"] for r in records}, key=ENGINES.index)
+    by_engine: dict[str, dict] = {}
+    for engine in engines_present:
+        rs = [r for r in records if r["engine"] == engine]
+        ok = [r for r in rs if r["status"] == "ok"]
+        e_named = [r for r in ok if read_by_id[r["answer_id"]]["brand_status"] == "named"]
+        e_ranks = [read_by_id[r["answer_id"]]["brand_rank"] for r in e_named
+                   if read_by_id[r["answer_id"]].get("brand_rank") is not None]
+        by_engine[engine] = {
+            "asked": len(rs),
+            "answered": len(ok),
+            "named": len(e_named),
+            "uncertain": sum(1 for r in ok if read_by_id[r["answer_id"]]["brand_status"] == "uncertain"),
+            "not_named": sum(1 for r in ok if read_by_id[r["answer_id"]]["brand_status"] == "not_named"),
+            "best_rank": min(e_ranks) if e_ranks else None,
+            "timed_out": sum(1 for r in rs if r["status"] == "timeout"),
+            "errors": sum(1 for r in rs if r["status"] == "error"),
+        }
+
+    # Competitors: names in the checked lists, grouped case-insensitively, brand excluded.
+    # Leading honorifics ("Dr", "Dr.", "Ms") are ignored when grouping, so the same person counts once.
+    candidates = brand_candidates(brand, [], website)
+    comp_count: Counter[str] = Counter()
+    comp_display: dict[str, str] = {}
+    comp_engines: dict[str, set[str]] = {}
+    for r in ok_records:
+        seen_here: set[str] = set()
+        for name in read_by_id[r["answer_id"]]["businesses"]:
+            key = _competitor_key(name)
+            if not key or key in seen_here:
+                continue
+            seen_here.add(key)
+            if any(f" {c} " in f" {key} " or f" {key} " in f" {c} " for c in candidates):
+                continue  # that's the brand itself
+            comp_count[key] += 1
+            comp_display.setdefault(key, name)
+            comp_engines.setdefault(key, set()).add(r["engine"])
+    competitors = [
+        {"name": comp_display[k], "answers": c, "engines": sorted(comp_engines[k], key=ENGINES.index)}
+        for k, c in sorted(comp_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    # Sources cited, grouped by domain.
+    domain_count: Counter[str] = Counter()
+    domain_links: dict[str, list[dict]] = {}
+    for r in ok_records:
+        seen_urls: set[str] = set()
+        for c in r["citations"]:
+            url = (c.get("url") or "").strip()
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            dom = (urlparse(url).netloc or "").lower()
+            if dom.startswith("www."):
+                dom = dom[4:]
+            if not dom:
+                continue
+            domain_count[dom] += 1
+            domain_links.setdefault(dom, []).append({"url": url, "title": c.get("title"), "engine": r["engine"]})
+    sources = [
+        {"domain": d, "count": c, "links": domain_links[d]}
+        for d, c in sorted(domain_count.items(), key=lambda kv: (-kv[1], kv[0]))
+    ]
+
+    return {
+        "named": len(named),
+        "total_answers": n_answers,
+        "attempted": len(records),
+        "uncertain": len(uncertain),
+        "not_named": sum(1 for r in ok_records if read_by_id[r["answer_id"]]["brand_status"] == "not_named"),
+        "best_rank": best_rank,
+        "timed_out": sum(1 for r in records if r["status"] == "timeout"),
+        "errors": sum(1 for r in records if r["status"] == "error"),
+        "by_engine": by_engine,
+        "competitors": competitors,
+        "sources": sources,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Report (HTML)
+# --------------------------------------------------------------------------- #
+
+def slugify(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    return s or "scan"
+
+
+def _esc(value) -> str:
+    return html.escape("" if value is None else str(value), quote=True)
+
+
+def _safe_href(url: str) -> str | None:
+    u = (url or "").strip()
+    return u if re.match(r"^https?://", u, flags=re.I) else None
+
+
+def _cell_state(record: dict | None, row: dict | None, code_only: bool) -> tuple[str, str]:
+    """Return (css class, label) for one matrix cell."""
+    if record is None:
+        return "na", "Not asked"
+    if record["status"] == "timeout":
+        return "na", "No answer (timed out)"
+    if record["status"] != "ok":
+        return "na", "No answer (error)"
+    if not (record.get("text") or "").strip():
+        return "na", "No answer in text"
+    if row is None:
+        return "na", "No answer in text"
+    status = row["brand_status"]
+    if status == "named":
+        rank = row.get("brand_rank")
+        return "named", (f"Named #{rank}" if rank else "Named")
+    if status == "uncertain":
+        return "uncertain", "Uncertain"
+    return "notnamed", "Not named"
+
+
+def _method_note(used: list[str], skipped: list[str]) -> str:
+    if used:
+        if len(used) == 1:
+            e = used[0]
+            first = f"We ask through the {ENGINE_LABEL[e]} with web search on. What you see in the {ENGINE_APP[e]} app can differ."
+        else:
+            labels = [ENGINE_LABEL[e] for e in used]
+            joined = " and ".join(labels)
+            apps = " and ".join(ENGINE_APP[e] for e in used)
+            first = f"We ask through the {joined} with web search on. What you see in the {apps} apps can differ."
+    else:
+        first = "No engine was available, so nothing was asked."
+    return first
+
+
+def render_html(run: dict) -> str:
+    stats = run["stats"]
+    reading_meta = run["reading"]
+    records = run["answers"]
+    read_by_id = {row["answer_id"]: row for row in run["results"]}
+    used = run["engines"]["used"]
+    skipped = run["engines"]["skipped"]
+    code_only = reading_meta["mode"] == "code_only"
+
+    # Group records by (question_index, engine), in run_index order.
+    cells: dict[tuple[int, str], list[dict]] = {}
+    for r in records:
+        cells.setdefault((r["question_index"], r["engine"]), []).append(r)
+    questions = sorted({r["question_index"] for r in records}) or [1, 2, 3]
+    question_text = {r["question_index"]: r["question"] for r in records}
+
+    out: list[str] = []
+    w = out.append
+
+    w("<!DOCTYPE html>")
+    w('<html lang="en">')
+    w("<head>")
+    w('<meta charset="utf-8">')
+    w('<meta name="viewport" content="width=device-width, initial-scale=1">')
+    w(f"<title>Did AI name {_esc(run['brand'])}? — quick scan</title>")
+    w("""<style>
+  :root {
+    --bg: #faf9f6; --ink: #1b1b1b; --muted: #5f5c57; --line: #d9d5cd;
+    --panel: #ffffff; --accent: #0b6e4f; --accent-soft: #e6f2ec;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 15px/1.55 Georgia, "Times New Roman", serif; }
+  .page { max-width: 980px; margin: 0 auto; padding: 40px 24px 72px; }
+  header { border-bottom: 2px solid var(--ink); padding-bottom: 18px; margin-bottom: 28px; }
+  .kicker { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .14em;
+    text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
+  h1 { font-size: 34px; line-height: 1.15; margin: 0 0 10px; font-weight: 700; }
+  h2 { font-size: 20px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  .subject { margin: 0; color: var(--muted); }
+  .headline { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin: 6px 0 4px; }
+  .headline .big { font-size: 30px; font-weight: 700; }
+  .headline .sub { color: var(--muted); }
+  .facts { display: flex; flex-wrap: wrap; gap: 10px 28px; margin: 14px 0 0; padding: 0; list-style: none;
+    font: 13px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+  .facts strong { color: var(--ink); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .08em;
+    text-transform: uppercase; color: var(--muted); background: #f3f1ec; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .q { width: 38%; }
+  .q .qn { font: 600 11px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); display: block; margin-bottom: 2px; }
+  details.cell { border: 0; }
+  details.cell > summary { cursor: pointer; list-style: none; display: block; }
+  details.cell > summary::-webkit-details-marker { display: none; }
+  .state { display: inline-block; font: 600 13px/1.4 ui-monospace, Consolas, monospace; padding: 1px 0; }
+  .state::after { content: " +"; color: var(--muted); font-weight: 400; }
+  details.cell[open] .state::after { content: " –"; }
+  .named .state { color: var(--accent); }
+  .uncertain .state { color: var(--muted); font-style: italic; }
+  .notnamed .state { color: var(--ink); }
+  .na .state { color: var(--muted); }
+  .named > summary { background: var(--accent-soft); margin: -8px -10px; padding: 8px 10px; }
+  .meta { display: block; font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); margin-top: 2px; }
+  .answer { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
+  .answer .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
+  .answer h4 { margin: 12px 0 4px; font: 600 11px/1.4 ui-monospace, Consolas, monospace;
+    letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+  .answer ol { margin: 0; padding-left: 20px; font-size: 13px; }
+  .answer li { margin: 2px 0; overflow-wrap: anywhere; }
+  a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+  a:hover { color: var(--accent); }
+  .badge { display: inline-block; border: 1px solid var(--line); background: var(--panel);
+    padding: 6px 10px; font: 12px/1.5 ui-monospace, Consolas, monospace; margin: 0 0 12px; }
+  .badge strong { font-weight: 600; }
+  .note { color: var(--muted); font-size: 14px; }
+  .method { background: var(--panel); border: 1px solid var(--line); padding: 16px 18px; }
+  .method p { margin: 0 0 8px; }
+  .method p:last-child { margin-bottom: 0; }
+  .empty { color: var(--muted); font-style: italic; }
+  footer { margin-top: 44px; padding-top: 12px; border-top: 1px solid var(--line);
+    font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+  @media (max-width: 700px) { table.matrix, table.matrix thead, table.matrix tbody,
+    table.matrix th, table.matrix td, table.matrix tr { display: block; width: 100%; }
+    table.matrix thead { display: none; } table.matrix td { border-top: 0; }
+    table.matrix td:first-child { border-top: 1px solid var(--line); }
+    table.matrix td::before { content: attr(data-engine); display: block; font: 600 10px/1.4 ui-monospace, Consolas, monospace;
+      letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 2px; } }
+</style>""")
+    w("</head>")
+    w("<body><div class=\"page\">")
+
+    # Header
+    w("<header>")
+    w('<p class="kicker">Quick scan · lab report</p>')
+    w(f"<h1>Did AI name {_esc(run['brand'])}?</h1>")
+    w(f'<p class="subject">{_esc(run["category"].capitalize())} in {_esc(run["city"])}, {_esc(run["country"])}'
+      + (f" · {_esc(run['website'])}" if run.get("website") else "") + "</p>")
+    w("</header>")
+
+    # Headline
+    w("<section>")
+    w('<p class="kicker">Result</p>')
+    w(f'<div class="headline"><span class="big">Named in {stats["named"]} of {stats["total_answers"]} answers</span>'
+      + (f'<span class="sub">best position #{stats["best_rank"]}</span>' if stats["best_rank"] else "")
+      + "</div>")
+    w(f'<p class="note">Counted from {stats["total_answers"]} successful answers out of {stats["attempted"]} asked. '
+      f'{stats["uncertain"]} uncertain (not counted). '
+      f'{stats["timed_out"]} timed out, {stats["errors"]} failed.</p>')
+    w('<ul class="facts">')
+    for engine in used:
+        s = stats["by_engine"].get(engine, {})
+        w(f'<li><strong>{_esc(ENGINE_LABEL[engine])}</strong> · named {s.get("named", 0)} of {s.get("answered", 0)}'
+          + (f' · best #{s["best_rank"]}' if s.get("best_rank") else "") + "</li>")
+    w("</ul>")
+    w("</section>")
+
+    # Matrix
+    w("<section>")
+    w("<h2>Answers by question and engine</h2>")
+    w('<p class="note">Each cell shows how the answer treated you. Click a cell to read the full answer and its sources. '
+      "Counted answers: " + _esc(", ".join(f"{ENGINE_LABEL[e]} ({s.get('answered', 0)} of {s.get('asked', 0)} answered)"
+                                         for e, s in stats["by_engine"].items())) + ".</p>")
+    w('<table class="matrix"><thead><tr><th class="q">Question</th>')
+    for engine in used:
+        w(f"<th>{_esc(ENGINE_LABEL[engine])}</th>")
+    w("</tr></thead><tbody>")
+    for q_idx in questions:
+        w('<tr><td class="q">')
+        w(f'<span class="qn">Q{q_idx}</span>{_esc(question_text.get(q_idx, ""))}')
+        w("</td>")
+        for engine in used:
+            w(f'<td data-engine="{_esc(ENGINE_LABEL[engine])}">')
+            for record in sorted(cells.get((q_idx, engine), []), key=lambda r: r["run_index"]):
+                row = read_by_id.get(record["answer_id"])
+                cls, label = _cell_state(record, row, code_only)
+                run_note = f'run {record["run_index"] + 1} · ' if record["run_index"] > 0 or len(cells.get((q_idx, engine), [])) > 1 else ""
+                model = record.get("model") or ENGINE_LABEL[engine]
+                w(f'<details class="cell {cls}"><summary><span class="state">{_esc(label)}</span>'
+                  f'<span class="meta">{_esc(run_note)}{_esc(model)} · {int(record.get("latency_ms") or 0)} ms'
+                  + (f' · {_esc(record["reason"])}' if record.get("reason") and record["status"] != "ok" else "")
+                  + "</span></summary>")
+                w('<div class="answer">')
+                if row and row["businesses"]:
+                    w('<h4>Businesses named, in order</h4><ol>')
+                    for name in row["businesses"]:
+                        w(f"<li>{_esc(name)}</li>")
+                    w("</ol>")
+                elif record["status"] == "ok" and record.get("text", "").strip():
+                    w('<h4>Businesses named</h4><p class="note">Not listed'
+                      + (" (code-only check: no reader model was available)." if code_only else ".") + "</p>")
+                if record.get("text", "").strip():
+                    w(f'<h4>Full answer</h4><div class="text">{_esc(record["text"])}</div>')
+                cites = record.get("citations") or []
+                if cites:
+                    w("<h4>Sources cited in this answer</h4><ol>")
+                    for c in cites:
+                        href = _safe_href(c.get("url", ""))
+                        title = c.get("title") or c.get("url") or "source"
+                        if href:
+                            w(f'<li><a href="{_esc(href)}" target="_blank" rel="noopener noreferrer">{_esc(title)}</a> '
+                              f'<span class="meta">{_esc(href)}</span></li>')
+                        else:
+                            w(f"<li>{_esc(title)} <span class=\"meta\">{_esc(c.get('url', ''))}</span></li>")
+                    w("</ol>")
+                elif record["status"] == "ok":
+                    w('<p class="note">No sources were cited in this answer.</p>')
+                w("</div></details>")
+            w("</td>")
+        w("</tr>")
+    w("</tbody></table>")
+    w("</section>")
+
+    # Named instead of you
+    w("<section>")
+    w("<h2>Named instead of you</h2>")
+    if stats["competitors"]:
+        w('<table><thead><tr><th>Business</th><th class="num">Answers naming it</th><th>Engines</th></tr></thead><tbody>')
+        for c in stats["competitors"]:
+            w(f'<tr><td>{_esc(c["name"])}</td><td class="num">{c["answers"]} of {stats["total_answers"]}</td>'
+              f'<td>{_esc(", ".join(ENGINE_APP[e] for e in c["engines"]))}</td></tr>')
+        w("</tbody></table>")
+        w('<p class="note">Counted from the checked business lists of successful answers only. '
+          "A name is only listed if it really appears in the answer text.</p>")
+    elif code_only:
+        w('<p class="empty">No business list: the answers were checked by code only (no reader model was available), '
+          "so competitors cannot be listed.</p>")
+    else:
+        w('<p class="empty">No other businesses were named in the checked lists.</p>')
+    w("</section>")
+
+    # Sources cited by domain
+    w("<section>")
+    w("<h2>Sources cited by domain</h2>")
+    if stats["sources"]:
+        w('<table><thead><tr><th>Domain</th><th class="num">Times cited</th><th>Links</th></tr></thead><tbody>')
+        for s in stats["sources"]:
+            links = []
+            seen: set[str] = set()
+            for link in s["links"]:
+                if link["url"] in seen:
+                    continue
+                seen.add(link["url"])
+                href = _safe_href(link["url"])
+                label = link.get("title") or link["url"]
+                if href:
+                    links.append(f'<a href="{_esc(href)}" target="_blank" rel="noopener noreferrer">{_esc(label)}</a>')
+                else:
+                    links.append(_esc(label))
+            w(f'<tr><td>{_esc(s["domain"])}</td><td class="num">{s["count"]}</td><td>{" · ".join(links)}</td></tr>')
+        w("</tbody></table>")
+    else:
+        w('<p class="empty">No sources were cited in the successful answers.</p>')
+    w("</section>")
+
+    # Method
+    w("<section>")
+    w("<h2>Method</h2>")
+    if reading_meta["mode"] == "nebius":
+        tps = f'{reading_meta["tokens_per_sec"]} tok/s' if reading_meta.get("tokens_per_sec") else "tok/s n/a"
+        w(f'<p class="badge">Read by <strong>Nebius · {_esc(reading_meta["model"])}</strong> · '
+          f'{_esc(reading_meta["latency_ms"])} ms · {_esc(tps)}</p>')
+    w('<div class="method">')
+    w(f"<p>{_esc(_method_note(used, skipped))}</p>")
+    if used:
+        w(f"<p>Questions asked ({_esc(run['engines']['runs_per_question'])} run(s) per question, "
+          f"{_esc(', '.join(ENGINE_LABEL[e] for e in used))}, web search on, "
+          f"location {_esc(run['city'])}, {_esc(run['country'])}). The questions do not contain the brand name "
+          "and do not ask the AI to list names.</p>")
+    if skipped:
+        w("<p>Skipped: " + _esc(", ".join(ENGINE_LABEL[e] for e in skipped))
+          + " — no API key configured. No answers were collected from "
+          + _esc(" or ".join(ENGINE_APP[e] for e in skipped)) + ".</p>")
+    if len(used) == 1:
+        w("<p>Only one engine was available, so each question was asked twice (two independent runs) "
+          "and both runs are counted.</p>")
+    if code_only:
+        w("<p>Reading was done by code only: no reader model was available or the reader call failed, so "
+          "whether you were named is checked by matching your name, aliases and domain in the answer text. "
+          "Competitors are not listed.</p>")
+    else:
+        w(f"<p>Answers were read by {_esc(reading_meta['model'])} (mode: {_esc(reading_meta['mode'])}), which "
+          "extracts the business names it sees. Code then drops any name that does not appear in the answer text "
+          "and checks whether your brand is named.</p>")
+    w("<p>Only successful answers are counted. A quick scan is a small sample: "
+      f"{_esc(stats['total_answers'])} answers. Results can change between runs.</p>")
+    w("</div>")
+    w("</section>")
+
+    w(f"<footer>Generated {_esc(run['generated_at'])} · wall time {run['wall_time_ms']} ms · "
+      f"raw run: {_esc(run['files']['json'])}</footer>")
+    w("</div></body></html>")
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def run_scan(brand: str, category: str, city: str, website: str | None = None,
+             country: str = "GB", reports_dir: Path | None = None) -> dict:
+    reports_dir = reports_dir or (ROOT / "reports")
+    started = time.perf_counter()
+
+    used, skipped = available_engines()
+    plan = build_plan(used, category, city)
+    runs_per_question = 2 if len(used) == 1 else 1
+    records, _ask_wall_ms = ask_all(plan, country, city)
+
+    ok_records = [r for r in records if r["status"] == "ok"]
+    reading = read_answers(ok_records, brand, aliases=[], domain=website)
+    stats = summarise(records, reading, brand, website)
+
+    wall_ms = int(round((time.perf_counter() - started) * 1000))
+    slug = slugify(f"{brand} {city}")
+    html_path = reports_dir / f"{slug}.html"
+    json_path = reports_dir / f"{slug}.json"
+
+    run = {
+        "brand": brand,
+        "category": category,
+        "city": city,
+        "country": country,
+        "website": website,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "wall_time_ms": wall_ms,
+        "engines": {"used": used, "skipped": skipped, "runs_per_question": runs_per_question},
+        "questions": [{"question_index": i, "question": t.format(category=category, city=city)}
+                      for i, t in enumerate(QUESTIONS, start=1)],
+        "answers": records,
+        "results": list(reading),
+        "reading": reading.meta(),
+        "stats": stats,
+        "files": {"html": f"reports/{slug}.html", "json": f"reports/{slug}.json"},
+    }
+
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    html_path.write_text(render_html(run), encoding="utf-8")
+    json_path.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+    return run
+
+
+def print_summary(run: dict) -> None:
+    s = run["stats"]
+    print(f"Brand:   {run['brand']} ({run['category']}, {run['city']}, {run['country']})")
+    used, skipped = run["engines"]["used"], run["engines"]["skipped"]
+    print("Engines: " + (", ".join(used) or "none")
+          + f" — {s['attempted']} calls, {run['engines']['runs_per_question']} run(s) per question")
+    if skipped:
+        print("Skipped: " + ", ".join(f"{e} (no key)" for e in skipped))
+    r = run["reading"]
+    if r["mode"] == "nebius":
+        tps = f", {r['tokens_per_sec']} tok/s" if r.get("tokens_per_sec") else ""
+        print(f"Reader:  Nebius {r['model']} ({r['latency_ms']} ms{tps})")
+    elif r["mode"] == "claude":
+        print(f"Reader:  Claude {r['model']} ({r['latency_ms']} ms)")
+    else:
+        print(f"Reader:  code only ({r.get('error') or 'no reader configured'})")
+
+    print()
+    print(f"Named in {s['named']} of {s['total_answers']} answers")
+    print(f"Uncertain: {s['uncertain']} (not counted)   Timed out: {s['timed_out']}   Errors: {s['errors']}")
+    print(f"Best rank: {('#' + str(s['best_rank'])) if s['best_rank'] else 'none'}")
+    print("By engine:")
+    for engine, e in s["by_engine"].items():
+        print(f"  {engine:<10} asked {e['asked']}, answered {e['answered']}, named {e['named']}, "
+              f"uncertain {e['uncertain']}, not named {e['not_named']}, "
+              f"best rank {('#' + str(e['best_rank'])) if e['best_rank'] else 'none'}, "
+              f"timed out {e['timed_out']}, errors {e['errors']}")
+    print("Named instead of you:")
+    if s["competitors"]:
+        for i, c in enumerate(s["competitors"], start=1):
+            print(f"  {i:>2}. {c['name']} — {c['answers']} of {s['total_answers']} answers")
+    else:
+        print("  (none listed)")
+    print()
+    print(f"Total wall time: {run['wall_time_ms'] / 1000:.1f} s")
+    print(f"Report: {run['files']['html']}")
+    print(f"Raw run: {run['files']['json']}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Quick scan: did AI name this business?")
+    parser.add_argument("--brand", required=True)
+    parser.add_argument("--category", required=True)
+    parser.add_argument("--city", required=True)
+    parser.add_argument("--country", default="GB")
+    parser.add_argument("--website", default=None, help="brand website or domain (used for matching and reading)")
+    args = parser.parse_args(argv)
+
+    run = run_scan(args.brand, args.category, args.city, website=args.website, country=args.country)
+    print_summary(run)
+    return 0 if run["engines"]["used"] else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
