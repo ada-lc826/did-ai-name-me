@@ -20,6 +20,7 @@ import os
 import time
 from pathlib import Path
 
+import anthropic
 import httpx
 from dotenv import load_dotenv
 
@@ -28,6 +29,9 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 PERPLEXITY_URL = "https://api.perplexity.ai/chat/completions"
 OPENAI_URL = "https://api.openai.com/v1/responses"
+# Pinned explicitly: this shell sets ANTHROPIC_BASE_URL for Claude Code (Fireworks),
+# so the SDK must never pick the endpoint or key up from ANTHROPIC_* env vars.
+CLAUDE_BASE_URL = "https://api.anthropic.com"
 
 
 def _result(
@@ -39,6 +43,7 @@ def _result(
     latency_ms: int = 0,
     status: str = "ok",
     reason: str | None = None,
+    web_search_requests: int | None = None,
 ) -> dict:
     out: dict = {
         "engine": engine,
@@ -50,6 +55,8 @@ def _result(
     }
     if reason is not None:
         out["reason"] = reason
+    if web_search_requests is not None:
+        out["web_search_requests"] = web_search_requests
     return out
 
 
@@ -178,24 +185,126 @@ def ask_openai(question: str, country: str, city: str = "", timeout_s: float = 1
         return _result(engine, model, latency_ms=latency, status="error", reason=f"bad response: {exc}")
 
     # The Responses API may return output_text directly, or text inside message items.
-    text_parts: list[str] = []
+    # Citations always come from the output_text annotations.
+    output_text = data.get("output_text")
     raw_citations: list[dict] = []
-    if isinstance(data.get("output_text"), str):
-        text_parts.append(data["output_text"])
+    part_texts: list[str] = []
     for item in data.get("output") or []:
         if not isinstance(item, dict):
             continue
         for part in item.get("content") or []:
             if not isinstance(part, dict) or part.get("type") != "output_text":
                 continue
-            if not text_parts:
-                text_parts.append(part.get("text") or "")
+            part_texts.append(part.get("text") or "")
             for ann in part.get("annotations") or []:
                 if isinstance(ann, dict) and ann.get("type") == "url_citation":
                     raw_citations.append({"url": ann.get("url"), "title": ann.get("title")})
 
-    text = "\n".join(t for t in text_parts if t).strip()
+    if isinstance(output_text, str) and output_text.strip():
+        text = output_text
+    else:
+        text = "\n".join(t for t in part_texts if t)
+    text = text.strip()
     return _result(
         engine, model,
         text=text, citations=_dedupe_citations(raw_citations), latency_ms=latency, status="ok",
+    )
+
+
+def _field(obj, name: str, default=None):
+    """Read a field from either an SDK model object or a plain dict."""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def ask_claude(question: str, country: str, city: str = "", timeout_s: float = 12) -> dict:
+    """Ask Claude with the server-side web_search tool on, via the anthropic SDK."""
+    engine = "claude"
+    model = os.getenv("CLAUDE_SCAN_MODEL") or "claude-haiku-5-5"
+    api_key = (os.getenv("CLAUDE_SCAN_API_KEY") or "").strip()
+    if not api_key:
+        return _result(engine, model, status="error", reason="no key")
+
+    location: dict = {"type": "approximate", "country": country}
+    if city:
+        location["city"] = city
+    tools = [
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 3,
+            "user_location": location,
+        }
+    ]
+
+    start = time.perf_counter()
+    deadline = start + timeout_s
+    messages: list[dict] = [{"role": "user", "content": question}]
+    text_parts: list[str] = []
+    raw_citations: list[dict] = []
+    web_search_requests = 0
+
+    client = anthropic.Anthropic(
+        api_key=api_key,
+        base_url=CLAUDE_BASE_URL,
+        timeout=timeout_s,
+        max_retries=0,
+    )
+    try:
+        # At most two calls: the original request, plus one continuation on pause_turn.
+        for attempt in range(2):
+            remaining = deadline - time.perf_counter()
+            if attempt > 0 and remaining <= 0.05:
+                break  # out of time to continue; return what we have
+            try:
+                resp = client.messages.create(
+                    model=model,
+                    max_tokens=1024,
+                    messages=messages,
+                    tools=tools,
+                    timeout=max(remaining, 0.05),
+                )
+            except anthropic.APITimeoutError:
+                return _result(engine, model, text="\n".join(text_parts).strip(),
+                               citations=_dedupe_citations(raw_citations),
+                               latency_ms=_elapsed_ms(start), status="timeout", reason="timeout",
+                               web_search_requests=web_search_requests)
+            except anthropic.APIStatusError as exc:
+                return _result(
+                    engine, model, latency_ms=_elapsed_ms(start), status="error",
+                    reason=_redact(f"http {exc.status_code}: {str(exc)[:300]}", api_key),
+                )
+            except (anthropic.APIConnectionError, anthropic.AnthropicError) as exc:
+                return _result(
+                    engine, model, latency_ms=_elapsed_ms(start), status="error",
+                    reason=_redact(f"{type(exc).__name__}: {exc}", api_key),
+                )
+
+            for block in _field(resp, "content") or []:
+                if _field(block, "type") != "text":
+                    continue
+                text_parts.append(_field(block, "text") or "")
+                for cit in _field(block, "citations") or []:
+                    if _field(cit, "type") == "web_search_result_location":
+                        raw_citations.append({"url": _field(cit, "url"), "title": _field(cit, "title")})
+
+            usage = _field(resp, "usage")
+            server_tool_use = _field(usage, "server_tool_use") if usage is not None else None
+            if server_tool_use is not None:
+                web_search_requests += int(_field(server_tool_use, "web_search_requests", 0) or 0)
+
+            if _field(resp, "stop_reason") == "pause_turn" and attempt == 0:
+                messages.append({"role": "assistant", "content": _field(resp, "content")})
+                continue
+            break
+    finally:
+        client.close()
+
+    text = "\n".join(t for t in text_parts if t).strip()
+    return _result(
+        engine, model,
+        text=text, citations=_dedupe_citations(raw_citations),
+        latency_ms=_elapsed_ms(start), status="ok",
+        web_search_requests=web_search_requests,
     )

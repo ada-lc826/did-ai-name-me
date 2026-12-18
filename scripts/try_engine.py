@@ -1,9 +1,9 @@
 """Ask one question to one engine and print a short summary.
 
 Usage:
-    uv run python scripts/try_engine.py perplexity
-    uv run python scripts/try_engine.py openai
-    uv run python scripts/try_engine.py perplexity --question "..." --country US --city Austin
+    uv run python scripts/try_engine.py --engine perplexity
+    uv run python scripts/try_engine.py --engine openai
+    uv run python scripts/try_engine.py --engine claude --question "..." --country US --city Austin
 """
 
 from __future__ import annotations
@@ -15,14 +15,14 @@ from pathlib import Path
 # Allow running the script directly without installing the project.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from geo.engines import ask_openai, ask_perplexity  # noqa: E402
+from geo.engines import ask_claude, ask_openai, ask_perplexity  # noqa: E402
 
-ENGINES = {"perplexity": ask_perplexity, "openai": ask_openai}
+ENGINES = {"perplexity": ask_perplexity, "openai": ask_openai, "claude": ask_claude}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ask one engine one question.")
-    parser.add_argument("engine", choices=sorted(ENGINES))
+    parser.add_argument("--engine", required=True, choices=sorted(ENGINES))
     parser.add_argument("--question", default="What are the best coffee shops in Austin?")
     parser.add_argument("--country", default="US")
     parser.add_argument("--city", default="Austin")
@@ -36,6 +36,8 @@ def main() -> int:
     print(f"text length:  {len(res['text'])} chars")
     print(f"citations:    {len(res['citations'])}")
     print(f"latency:      {res['latency_ms']} ms")
+    if "web_search_requests" in res:
+        print(f"web searches: {res['web_search_requests']}")
     if res["text"]:
         preview = res["text"][:200].replace("\n", " ")
         print(f"preview:      {preview}{'...' if len(res['text']) > 200 else ''}")
