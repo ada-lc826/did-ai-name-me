@@ -4,9 +4,10 @@
   "city": "Clapham, London",
   "country": "GB",
   "website": "https://brightsmile.example",
+  "depth": "quick",
   "example": true,
-  "generated_at": "2026-12-19T14:53:49+00:00",
-  "wall_time_ms": 8,
+  "generated_at": "2026-12-19T15:09:11+00:00",
+  "wall_time_ms": 11,
   "engines": {
     "used": [
       "openai",
@@ -308,7 +309,12 @@
           "--- OAI-SearchBot ---",
           "User-agent: OAI-SearchBot",
           "Disallow: /"
-        ]
+        ],
+        "paste": {
+          "label": "Copy and adapt: robots.txt lines",
+          "content": "# What we found in your robots.txt (these lines block AI search crawlers):\n# OAI-SearchBot\nUser-agent: OAI-SearchBot\nDisallow: /\n\n# Lines that allow the AI search crawlers instead (you decide):\nUser-agent: OAI-SearchBot\nAllow: /",
+          "note": "This only covers the search crawlers we check (OAI-SearchBot, PerplexityBot, Claude-SearchBot); you decide what your robots.txt allows. This may help; we cannot promise it will change how AI answers describe you."
+        }
       },
       {
         "rule": "cited_elsewhere",
@@ -327,9 +333,26 @@
         "evidence": [
           "No JSON-LD blocks found on the homepage.",
           "Wanted one of: LocalBusiness (or a subtype such as Dentist), Organization, Product"
-        ]
+        ],
+        "paste": {
+          "label": "Copy and adapt: JSON-LD for your homepage",
+          "content": "<script type=\"application/ld+json\">\n{\n  \"@context\": \"https://schema.org\",\n  \"@type\": \"LocalBusiness\",\n  \"name\": \"Bright Smile Dental\",\n  \"url\": \"https://brightsmile.example\",\n  \"address\": {\n    \"@type\": \"PostalAddress\",\n    \"streetAddress\": \"REPLACE: street address\",\n    \"addressLocality\": \"Clapham, London\"\n  },\n  \"telephone\": \"REPLACE: phone\"\n}\n</script>",
+          "note": "Fill in every REPLACE: part with your real details before publishing. This may help; we cannot promise it will change how AI answers describe you."
+        }
       }
     ]
+  },
+  "history": {
+    "previous": [
+      {
+        "date": "2026-11-21 09:30 UTC",
+        "depth": "quick",
+        "named": 1,
+        "total": 6,
+        "best_rank": 4
+      }
+    ],
+    "comparison": "No clear change: 1 of 6 then, 2 of 5 now. With samples this small, a difference like this can be chance."
   },
   "files": {
     "html": "reports/example.html",

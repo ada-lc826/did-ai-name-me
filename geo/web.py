@@ -10,8 +10,8 @@ Routes:
     GET  /example  the fictional example report (reports/example.html)
 
 Limits (to protect the API budget): at most 1 scan running at a time and at most
-10 scans per server start. No other files are served. User input is never echoed
-unescaped, and errors are plain pages, never tracebacks.
+10 scans per server start (a deeper scan counts as 2). No other files are served.
+User input is never echoed unescaped, and errors are plain pages, never tracebacks.
 """
 
 from __future__ import annotations
@@ -61,15 +61,15 @@ class ScanState:
         with self._lock:
             return self.running, self.scans_started, self.max_scans
 
-    def try_start(self) -> str | None:
-        """Reserve a scan slot. Returns None on success, else 'busy' or 'limit'."""
+    def try_start(self, cost: int = 1) -> str | None:
+        """Reserve a scan slot (a deeper scan costs 2). Returns None on success, else 'busy' or 'limit'."""
         with self._lock:
             if self.running:
                 return "busy"
-            if self.scans_started >= self.max_scans:
+            if self.scans_started + cost > self.max_scans:
                 return "limit"
             self.running = True
-            self.scans_started += 1
+            self.scans_started += cost
             return None
 
     def finish(self) -> None:
@@ -97,6 +97,10 @@ BASE_CSS = THEME_CSS + """
     transition: border-color .15s, background .15s; }
   input[type=text]:hover { border-color: var(--line); }
   input[type=text]:focus { outline: none; background: var(--panel); border-color: var(--ink); }
+  .choice { display: flex; align-items: flex-start; gap: 9px; font: 400 14.5px/1.5 var(--sans);
+    color: var(--ink); margin: 7px 0; cursor: pointer; }
+  .choice input { margin: 4px 0 0; accent-color: var(--ink); }
+  .choice span { text-wrap: pretty; }
   .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 6px; }
   button { width: 100%; font: 600 16px/1.2 var(--sans); color: #fff; background: var(--ink);
     border: 0; border-radius: 999px; padding: 15px 22px; margin-top: 4px; cursor: pointer;
@@ -147,7 +151,7 @@ def render_home(state: ScanState) -> str:
             "Restart the server to run more scans."
         )
     elif running:
-        notices.append("A scan is running right now. Try again in about 15 seconds.")
+        notices.append("A scan is running right now. Try again in a minute or so.")
     notice_html = "".join(f'<div class="notice">{html.escape(n, quote=True)}</div>' for n in notices)
 
     disabled = " disabled" if limit_reached else ""
@@ -173,6 +177,13 @@ def render_home(state: ScanState) -> str:
     <input type="text" id="website" name="website" maxlength="{MAX_WEBSITE_LEN}">
     <span class="hint">Used to match your brand and for the "Fix first" website checks.</span>
   </div>
+  <div class="field">
+    <label>Scan depth</label>
+    <label class="choice"><input type="radio" name="depth" value="quick" checked>
+      <span>Quick: 6 answers, about 15 seconds</span></label>
+    <label class="choice"><input type="radio" name="depth" value="deep">
+      <span>Deeper: 15 answers, about 40 seconds, costs more API credit</span></label>
+  </div>
   <button type="submit" id="scan-button"{disabled}>Scan my business</button>
 </form>
 """
@@ -185,15 +196,17 @@ def render_home(state: ScanState) -> str:
   form.addEventListener("submit", function (event) {
     if (sent) { event.preventDefault(); return false; }
     sent = true;
+    var chosen = form.querySelector('input[name="depth"]:checked');
+    var deep = chosen && chosen.value === "deep";
     button.disabled = true;
-    button.textContent = "Scanning, about 15 seconds...";
+    button.textContent = deep ? "Scanning, about 40 seconds..." : "Scanning, about 15 seconds...";
     return true;
   });
 })();
 """
     body = f"""
 <header>
-  <p class="kicker">Quick scan · about 15 seconds</p>
+  <p class="kicker">Quick or deeper scan · 15-40 seconds</p>
   <h1>Did AI name you?</h1>
   <p class="sub">{html.escape(SUBLINE, quote=True)}</p>
 </header>
@@ -201,7 +214,8 @@ def render_home(state: ScanState) -> str:
 {form}
 <p class="honesty">{html.escape(HONESTY_LINE, quote=True)}</p>
 <p class="more"><a href="/example">See a fictional example report</a></p>
-<footer>Scans run on this machine only (127.0.0.1). One scan at a time, up to {max_scans} scans per server start.</footer>
+<footer>Scans run on this machine only (127.0.0.1). One scan at a time, up to {max_scans} scans
+per server start (a deeper scan counts as two).</footer>
 """
     return _page("Did AI name you?", body, script=script)
 
@@ -219,6 +233,7 @@ def validate_form(form: dict[str, list[str]]) -> tuple[dict, list[str]]:
         "category": get("category"),
         "city": get("city"),
         "website": get("website"),
+        "depth": get("depth") or "quick",
     }
     errors: list[str] = []
     labels = {"brand": "Business name", "category": "What you do", "city": "City or area"}
@@ -229,6 +244,8 @@ def validate_form(form: dict[str, list[str]]) -> tuple[dict, list[str]]:
             errors.append(f"{label} must be {MAX_TEXT_LEN} characters or fewer.")
     if len(values["website"]) > MAX_WEBSITE_LEN:
         errors.append(f"Website must be {MAX_WEBSITE_LEN} characters or fewer.")
+    if values["depth"] not in ("quick", "deep"):
+        errors.append("Scan depth must be Quick or Deeper.")
     return values, errors
 
 
@@ -313,11 +330,11 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         state: ScanState = self.server.scan_state  # type: ignore[attr-defined]
-        refusal = state.try_start()
+        refusal = state.try_start(2 if values["depth"] == "deep" else 1)
         if refusal == "busy":
             self._send(HTTPStatus.TOO_MANY_REQUESTS, _error_page(
                 HTTPStatus.TOO_MANY_REQUESTS, "A scan is already running",
-                "Only one scan runs at a time. Wait about 15 seconds, then try again."))
+                "Only one scan runs at a time. Wait a minute or so, then try again."))
             return
         if refusal == "limit":
             self._send(HTTPStatus.TOO_MANY_REQUESTS, _error_page(
@@ -330,6 +347,7 @@ class Handler(BaseHTTPRequestHandler):
             run = run_scan(
                 values["brand"], values["category"], values["city"],
                 website=values["website"] or None,
+                depth=values["depth"],
             )
             body = render_html(run)
         except Exception:  # noqa: BLE001 — never show a traceback
@@ -360,7 +378,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     server = make_server(HOST, args.port)
     print(f"Did AI name you? running at http://{HOST}:{args.port}  (Ctrl+C to stop)")
-    print(f"Limits: 1 scan at a time, {MAX_SCANS_PER_START} scans per server start.")
+    print(f"Limits: 1 scan at a time, {MAX_SCANS_PER_START} scans per server start "
+          "(a deeper scan counts as two).")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

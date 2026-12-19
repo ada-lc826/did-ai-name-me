@@ -95,6 +95,10 @@
     background: var(--wash); border-radius: 999px; padding: 6px 10px; margin: 0 0 12px; }
   .finding pre { margin: 6px 0 0; padding: 12px 14px; background: var(--wash); border-radius: 10px;
     font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .finding .pastelabel { font: 600 12.5px/1.4 var(--sans); color: var(--muted); margin: 14px 0 0; }
+  button.copy { font: 600 12px/1 var(--sans); color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 999px; padding: 7px 13px; cursor: pointer; margin: 8px 0 0; }
+  button.copy:hover { border-color: #c3c9d6; }
   @media (max-width: 700px) {
     .page { padding-top: 32px; } .headline .big { font-size: 32px; } section.result { padding: 22px 20px; }
     table.matrix, table.matrix thead, table.matrix tbody,
@@ -124,6 +128,14 @@
 </ul>
 </section>
 <section>
+<h2>Previous scans</h2>
+<p class="note">No clear change: 1 of 6 then, 2 of 5 now. With samples this small, a difference like this can be chance.</p>
+<table><thead><tr><th>Date</th><th>Depth</th><th>Result</th><th>Best position</th></tr></thead><tbody>
+<tr><td>2026-11-21 09:30 UTC</td><td>Quick</td><td>named 1 of 6</td><td>#4</td></tr>
+</tbody></table>
+<p class="note">Earlier scans of the same business, category and city. Samples are small, so read differences between scans with caution.</p>
+</section>
+<section>
 <h2>Fix first</h2>
 <div class="finding first">
 <p class="rule">robots_blocked</p>
@@ -131,6 +143,17 @@
 <pre>--- OAI-SearchBot ---
 User-agent: OAI-SearchBot
 Disallow: /</pre>
+<p class="pastelabel">Copy and adapt: robots.txt lines</p>
+<pre># What we found in your robots.txt (these lines block AI search crawlers):
+# OAI-SearchBot
+User-agent: OAI-SearchBot
+Disallow: /
+
+# Lines that allow the AI search crawlers instead (you decide):
+User-agent: OAI-SearchBot
+Allow: /</pre>
+<button type="button" class="copy">Copy</button>
+<p class="note">This only covers the search crawlers we check (OAI-SearchBot, PerplexityBot, Claude-SearchBot); you decide what your robots.txt allows. This may help; we cannot promise it will change how AI answers describe you.</p>
 </div>
 <h3>Also worth checking</h3>
 <div class="finding">
@@ -147,6 +170,23 @@ https://reviews.example/top-clinics-clapham</pre>
 <p>No LocalBusiness, Organization or Product structured data (JSON-LD) was found on your homepage. Adding JSON-LD that describes your business may help search engines and AI systems understand it.</p>
 <pre>No JSON-LD blocks found on the homepage.
 Wanted one of: LocalBusiness (or a subtype such as Dentist), Organization, Product</pre>
+<p class="pastelabel">Copy and adapt: JSON-LD for your homepage</p>
+<pre>&lt;script type=&quot;application/ld+json&quot;&gt;
+{
+  &quot;@context&quot;: &quot;https://schema.org&quot;,
+  &quot;@type&quot;: &quot;LocalBusiness&quot;,
+  &quot;name&quot;: &quot;Bright Smile Dental&quot;,
+  &quot;url&quot;: &quot;https://brightsmile.example&quot;,
+  &quot;address&quot;: {
+    &quot;@type&quot;: &quot;PostalAddress&quot;,
+    &quot;streetAddress&quot;: &quot;REPLACE: street address&quot;,
+    &quot;addressLocality&quot;: &quot;Clapham, London&quot;
+  },
+  &quot;telephone&quot;: &quot;REPLACE: phone&quot;
+}
+&lt;/script&gt;</pre>
+<button type="button" class="copy">Copy</button>
+<p class="note">Fill in every REPLACE: part with your real details before publishing. This may help; we cannot promise it will change how AI answers describe you.</p>
 </div>
 <p class="note">These are suggestions based on what we could detect. They may help; we cannot promise they will change how AI answers describe you.</p>
 </section>
@@ -266,11 +306,27 @@ Wanted one of: LocalBusiness (or a subtype such as Dentist), Organization, Produ
 <h2>Method</h2>
 <div class="method">
 <p>We ask through the OpenAI web search (API) and Perplexity API with web search on. What you see in the OpenAI and Perplexity apps can differ.</p>
+<p>This was a quick scan: 3 questions, 6 answers planned.</p>
 <p>Questions asked (1 run(s) per question, OpenAI web search (API), Perplexity API, web search on, location Clapham, London, GB). The questions do not contain the brand name and do not ask the AI to list names.</p>
 <p>Skipped: Claude API — no API key configured. No answers were collected from Claude.</p>
 <p>Answers were read by claude-haiku-5-5 (mode: claude), which extracts the business names it sees. Code then drops any name that does not appear in the answer text, drops generic phrases (such as "emergency dentist") that are not a specific business, and checks whether your brand is named.</p>
 <p>Only successful answers are counted. A quick scan is a small sample: 5 answers. Results can change between runs.</p>
 </div>
 </section>
-<footer>Generated 2026-12-19T14:53:49+00:00 · wall time 8 ms · raw run: reports/example.json</footer>
+<footer>Generated 2026-12-19T15:09:11+00:00 · wall time 11 ms · raw run: reports/example.json</footer>
+<script>
+(function () {
+  document.querySelectorAll('button.copy').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var pre = btn.previousElementSibling;
+      if (!pre || !navigator.clipboard) return;
+      navigator.clipboard.writeText(pre.textContent).then(function () {
+        var old = btn.textContent;
+        btn.textContent = 'Copied';
+        setTimeout(function () { btn.textContent = old; }, 1200);
+      });
+    });
+  });
+})();
+</script>
 </div></body></html>

@@ -74,6 +74,23 @@ FAKE_READING = {
     "q3-perplexity-r0": (["Clinic B"], "uncertain", None),
 }
 
+# One fictional earlier run so the "Previous scans" section is visible in the example.
+# Never read from reports/history/ when building the example.
+FAKE_PREVIOUS_RUN = {
+    "brand": BRAND,
+    "category": CATEGORY,
+    "city": CITY,
+    "country": COUNTRY,
+    "depth": "quick",
+    "example": True,
+    "generated_at": "2026-11-21T09:30:00+00:00",
+    "stats": {"named": 1, "total_answers": 6, "best_rank": 4},
+}
+
+
+def fake_load_history_runs(reports_dir, slug):
+    return [dict(FAKE_PREVIOUS_RUN)]
+
 
 def fake_ask_openai(question, country, city, timeout_s=12):
     return _fake_result(question, "openai")
@@ -148,6 +165,7 @@ def main() -> int:
     scan.ENGINE_FUNCS["perplexity"] = fake_ask_perplexity
     scan.read_answers = fake_read_answers
     scan.check_site = fake_check_site
+    scan.load_history_runs = fake_load_history_runs  # fictional earlier run; no real history is read
 
     run = scan.run_scan(BRAND, CATEGORY, CITY, website=WEBSITE, country=COUNTRY,
                         reports_dir=ROOT / "reports", slug="example", example=True)

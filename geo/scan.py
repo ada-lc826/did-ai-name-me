@@ -5,9 +5,13 @@ Usage:
 
 What it does (design doc sections 6.1-6.5):
   - Questions: the first 3 counted questions from 6.2, unchanged, no "list names" wording.
+    Depth "deep" adds two more questions in the same style (5 questions, 3 answers each).
   - Engines: every engine whose key is configured. If only one engine is available,
     each question is asked twice (run_index 0 and 1) so the scan still has 6 answers.
-  - All calls run in parallel under one hard 15 s limit; whatever came back is used.
+  - All calls run in parallel (at most 6 at a time) under one hard time limit
+    (15 s quick, 75 s deep); whatever came back is used.
+  - Every real run is also saved to reports/history/<slug>/<UTC timestamp>.json so the
+    report can compare with earlier scans of the same brand + category + city.
   - Answers are read with geo.reading.read_answers (model extracts, code checks).
   - Only successful answers are counted.
   - Writes reports/<slug>.html (static, all text escaped) and reports/<slug>.json (raw run).
@@ -40,13 +44,16 @@ from geo.reading import (
     normalise,
     read_answers,
 )
-from geo.sitecheck import check_site, order_findings
+from geo.sitecheck import SEARCH_BOTS, check_site, order_findings
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
 
 HARD_LIMIT_S = 15.0
+DEEP_LIMIT_S = 75.0
 ENGINE_TIMEOUT_S = 12.0
+# At most 6 engine calls in flight at once (any depth).
+MAX_CONCURRENT_CALLS = 6
 
 # Order used everywhere a list of engines is shown.
 ENGINES = ["openai", "perplexity", "claude"]
@@ -72,6 +79,22 @@ QUESTIONS = [
     "Which {category} in {city} have the best reviews?",
 ]
 
+# Depth "deep": the 3 quick questions plus two more, same rules — no brand name,
+# no "list names" wording, category-neutral. A deep scan is 5 questions x 3 answers = 15.
+DEEP_EXTRA_QUESTIONS = [
+    "I need {category} in {city} that take new patients or customers. Who should I contact?",
+    "How do the best {category} in {city} compare on price and quality?",
+]
+DEEP_QUESTIONS = QUESTIONS + DEEP_EXTRA_QUESTIONS
+
+DEPTHS = ("quick", "deep")
+DEPTH_LABEL = {"quick": "Quick scan", "deep": "Deeper scan"}
+
+
+def depth_limit_s(depth: str) -> float:
+    """Overall time budget: 15 s for quick, 75 s for deep."""
+    return DEEP_LIMIT_S if depth == "deep" else HARD_LIMIT_S
+
 
 # --------------------------------------------------------------------------- #
 # Asking
@@ -87,33 +110,41 @@ def available_engines() -> tuple[list[str], list[str]]:
     return avail, missing
 
 
-def build_plan(engines: list[str], category: str, city: str) -> list[dict]:
-    runs = [0, 1] if len(engines) == 1 else [0]
+def build_plan(engines: list[str], category: str, city: str, depth: str = "quick") -> list[dict]:
+    templates = DEEP_QUESTIONS if depth == "deep" else QUESTIONS
+    if depth == "deep":
+        # 3 answers per question (15 in total), spread across the engines in order.
+        pairs = [(engines[i % len(engines)], i // len(engines)) for i in range(3)]
+    else:
+        runs = [0, 1] if len(engines) == 1 else [0]
+        pairs = [(engine, run_index) for engine in engines for run_index in runs]
     plan = []
-    for q_idx, template in enumerate(QUESTIONS, start=1):
+    for q_idx, template in enumerate(templates, start=1):
         question = template.format(category=category, city=city)
-        for engine in engines:
-            for run_index in runs:
-                plan.append({
-                    "answer_id": f"q{q_idx}-{engine}-r{run_index}",
-                    "question_index": q_idx,
-                    "question": question,
-                    "engine": engine,
-                    "run_index": run_index,
-                })
+        for engine, run_index in pairs:
+            plan.append({
+                "answer_id": f"q{q_idx}-{engine}-r{run_index}",
+                "question_index": q_idx,
+                "question": question,
+                "engine": engine,
+                "run_index": run_index,
+            })
     return plan
 
 
-def ask_all(plan: list[dict], country: str, city: str) -> tuple[list[dict], int]:
-    """Ask every task in parallel. Returns (records in plan order, wall time ms)."""
+def ask_all(plan: list[dict], country: str, city: str, depth: str = "quick") -> tuple[list[dict], int]:
+    """Ask every task in parallel (at most MAX_CONCURRENT_CALLS at a time).
+
+    Returns (records in plan order, wall time ms)."""
+    limit_s = depth_limit_s(depth)
     start = time.perf_counter()
-    deadline = start + HARD_LIMIT_S
+    deadline = start + limit_s
 
     def run(task: dict) -> dict:
         fn = ENGINE_FUNCS[task["engine"]]
         return fn(task["question"], country, city, timeout_s=ENGINE_TIMEOUT_S)
 
-    executor = cf.ThreadPoolExecutor(max_workers=max(1, len(plan)))
+    executor = cf.ThreadPoolExecutor(max_workers=max(1, min(len(plan), MAX_CONCURRENT_CALLS)))
     futures = {executor.submit(run, task): task for task in plan}
     done, pending = cf.wait(futures, timeout=max(0.0, deadline - time.perf_counter()))
     elapsed_ms = int(round((time.perf_counter() - start) * 1000))
@@ -122,7 +153,7 @@ def ask_all(plan: list[dict], country: str, city: str) -> tuple[list[dict], int]
     for task in plan:
         fut = next((f for f, t in futures.items() if t is task), None)
         base = {**task, "status": "timeout", "model": None, "text": "", "citations": [],
-                "latency_ms": elapsed_ms, "reason": "overall 15 s limit"}
+                "latency_ms": elapsed_ms, "reason": f"overall {limit_s:.0f} s limit"}
         if fut is not None and fut in done:
             try:
                 res = fut.result()
@@ -442,6 +473,84 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
 
 
 # --------------------------------------------------------------------------- #
+# History: compare with the previous scan of the same slug
+# --------------------------------------------------------------------------- #
+
+def _history_dir(reports_dir: Path, slug: str) -> Path:
+    return reports_dir / "history" / slug
+
+
+def save_history_run(reports_dir: Path, slug: str, run: dict, ts: datetime) -> Path:
+    """Save a run to reports/history/<slug>/<UTC timestamp>.json. Never raises for a bad slug."""
+    d = _history_dir(reports_dir, slug)
+    d.mkdir(parents=True, exist_ok=True)
+    # Microseconds keep two runs in the same second apart; fixed width keeps sorting chronological.
+    path = d / f"{ts.strftime('%Y%m%dT%H%M%S%fZ')}.json"
+    path.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def load_history_runs(reports_dir: Path, slug: str) -> list[dict]:
+    """Earlier runs for this slug, oldest first. Unreadable files are skipped."""
+    runs: list[dict] = []
+    for p in sorted(_history_dir(reports_dir, slug).glob("*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            runs.append(data)
+    return runs
+
+
+def _history_date(generated_at) -> str:
+    try:
+        dt = datetime.fromisoformat(str(generated_at))
+    except (TypeError, ValueError):
+        return str(generated_at or "")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def comparison_sentence(prev: dict, current: dict) -> str | None:
+    """One honest sentence comparing this run with the most recent earlier one.
+
+    Compares the 95% Wilson intervals: if they overlap, the difference can be chance
+    and we say so; only when they do not overlap do we say "named more/less often".
+    Never claims a fix worked.
+    """
+    ps, cs = prev.get("stats") or {}, current.get("stats") or {}
+    pn, pt = ps.get("named", 0), ps.get("total_answers", 0)
+    cn, ct = cs.get("named", 0), cs.get("total_answers", 0)
+    if pt <= 0 or ct <= 0:
+        return None
+    pl, ph = wilson_interval(pn, pt)
+    cl, ch = wilson_interval(cn, ct)
+    counts = f"{pn} of {pt} then, {cn} of {ct} now"
+    if cl <= ph and pl <= ch:
+        return (f"No clear change: {counts}. With samples this small, "
+                "a difference like this can be chance.")
+    if cl > ph:
+        return f"Named more often: {counts}."
+    return f"Named less often: {counts}."
+
+
+def build_history_view(previous_runs: list[dict], current_stats: dict) -> dict:
+    """Rows for the "Previous scans" table (last 5, newest first) plus the comparison sentence."""
+    rows = []
+    for r in reversed(previous_runs[-5:]):
+        s = r.get("stats") or {}
+        rows.append({
+            "date": _history_date(r.get("generated_at")),
+            "depth": r.get("depth") or "quick",
+            "named": s.get("named", 0),
+            "total": s.get("total_answers", 0),
+            "best_rank": s.get("best_rank"),
+        })
+    comparison = comparison_sentence(previous_runs[-1], {"stats": current_stats}) if previous_runs else None
+    return {"previous": rows, "comparison": comparison}
+
+
+# --------------------------------------------------------------------------- #
 # "Fix first" findings (section 6.6)
 # --------------------------------------------------------------------------- #
 
@@ -502,9 +611,105 @@ def cited_elsewhere_finding(records: list[dict], reading, brand: str, website: s
     }
 
 
+# --------------------------------------------------------------------------- #
+# "Copy and adapt" blocks for the fixable findings
+# --------------------------------------------------------------------------- #
+
+PASTE_NOTE_SUFFIX = "This may help; we cannot promise it will change how AI answers describe you."
+
+
+def _singular_category(category: str | None) -> str:
+    """Naive singular for the example sentence: "dentists" -> "dentist", "nail salons" -> "nail salon"."""
+    words = (category or "").strip().split()
+    if words and len(words[-1]) > 3 and words[-1].lower().endswith("s"):
+        words = words[:-1] + [words[-1][:-1]]
+    return " ".join(words)
+
+
+def _json_ld_paste(brand: str, website: str | None, city: str | None) -> dict:
+    """JSON-LD LocalBusiness snippet. Only what we know is filled in; everything else
+    is a clearly marked REPLACE: placeholder. No invented address, phone, rating or hours."""
+    data = {
+        "@context": "https://schema.org",
+        "@type": "LocalBusiness",
+        "name": brand,
+        "url": website or "REPLACE: your website URL",
+        "address": {
+            "@type": "PostalAddress",
+            "streetAddress": "REPLACE: street address",
+            "addressLocality": city or "REPLACE: city or area",
+        },
+        "telephone": "REPLACE: phone",
+    }
+    body = json.dumps(data, ensure_ascii=False, indent=2)
+    return {
+        "label": "Copy and adapt: JSON-LD for your homepage",
+        "content": f'<script type="application/ld+json">\n{body}\n</script>',
+        "note": ("Fill in every REPLACE: part with your real details before publishing. "
+                 + PASTE_NOTE_SUFFIX),
+    }
+
+
+def _robots_paste(finding: dict) -> dict | None:
+    """The exact blocking lines we found (from the evidence) and the lines to use instead."""
+    bots: list[str] = []
+    blocking: dict[str, list[str]] = {}
+    for line in (str(x) for x in (finding.get("evidence") or [])):
+        m = re.match(r"^--- (.+?) ---$", line.strip())
+        if m:
+            bot = m.group(1)
+            bots.append(bot)
+            blocking.setdefault(bot, [])
+        elif bots:
+            blocking[bots[-1]].append(line)
+    if not bots:
+        return None
+    lines = ["# What we found in your robots.txt (these lines block AI search crawlers):"]
+    for bot in bots:
+        lines.append(f"# {bot}")
+        lines.extend(blocking.get(bot) or [f"User-agent: {bot}", "Disallow: /"])
+    lines.append("")
+    lines.append("# Lines that allow the AI search crawlers instead (you decide):")
+    for bot in bots:
+        lines.append(f"User-agent: {bot}")
+        lines.append("Allow: /")
+    return {
+        "label": "Copy and adapt: robots.txt lines",
+        "content": "\n".join(lines),
+        "note": (f"This only covers the search crawlers we check ({', '.join(SEARCH_BOTS)}); "
+                 "you decide what your robots.txt allows. " + PASTE_NOTE_SUFFIX),
+    }
+
+
+def _example_sentence_paste(brand: str, category: str | None, city: str | None) -> dict:
+    sentence = f"{brand} is a {_singular_category(category)} in {city or 'REPLACE: city or area'}."
+    return {
+        "label": "Copy and adapt: one sentence for your homepage",
+        "content": sentence,
+        "note": ("An example sentence to adapt in your own words, near the top of your homepage. "
+                 + PASTE_NOTE_SUFFIX),
+    }
+
+
+def _add_paste_blocks(findings: list[dict], brand: str, website: str | None,
+                      category: str | None, city: str | None) -> None:
+    """Attach a "Copy and adapt" block to each finding that has one."""
+    for f in findings:
+        rule = f.get("rule")
+        if rule == "no_structured_data":
+            f["paste"] = _json_ld_paste(brand, website, city)
+        elif rule == "robots_blocked":
+            paste = _robots_paste(f)
+            if paste:
+                f["paste"] = paste
+        elif rule in ("thin_html", "no_what_where"):
+            f["paste"] = _example_sentence_paste(brand, category, city)
+
+
 def build_fix_first(site_result: dict, records: list[dict], reading, brand: str,
                     website: str | None, *, competitor_names: list[str] | None = None,
-                    category: str | None = None, place: str | None = None) -> dict:
+                    category: str | None = None, place: str | None = None,
+                    city: str | None = None) -> dict:
     """Combine site findings and cited_elsewhere, in the design-doc order."""
     checked = bool(site_result.get("checked"))
     findings: list[dict] = []
@@ -514,10 +719,12 @@ def build_fix_first(site_result: dict, records: list[dict], reading, brand: str,
                                     category=category, place=place)
     if cited:
         findings.append(cited)
+    findings = order_findings(findings)
+    _add_paste_blocks(findings, brand, website, category, city if city is not None else place)
     return {
         "checked": checked,
         "reason": site_result.get("reason"),
-        "findings": order_findings(findings),
+        "findings": findings,
     }
 
 
@@ -668,6 +875,10 @@ REPORT_CSS = """
     background: var(--wash); border-radius: 999px; padding: 6px 10px; margin: 0 0 12px; }
   .finding pre { margin: 6px 0 0; padding: 12px 14px; background: var(--wash); border-radius: 10px;
     font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .finding .pastelabel { font: 600 12.5px/1.4 var(--sans); color: var(--muted); margin: 14px 0 0; }
+  button.copy { font: 600 12px/1 var(--sans); color: var(--ink); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 999px; padding: 7px 13px; cursor: pointer; margin: 8px 0 0; }
+  button.copy:hover { border-color: #c3c9d6; }
   @media (max-width: 700px) {
     .page { padding-top: 32px; } .headline .big { font-size: 32px; } section.result { padding: 22px 20px; }
     table.matrix, table.matrix thead, table.matrix tbody,
@@ -687,6 +898,7 @@ def render_html(run: dict) -> str:
     used = run["engines"]["used"]
     skipped = run["engines"]["skipped"]
     code_only = reading_meta["mode"] == "code_only"
+    deep = (run.get("depth") or "quick") == "deep"
 
     # Group records by (question_index, engine), in run_index order.
     cells: dict[tuple[int, str], list[dict]] = {}
@@ -704,7 +916,8 @@ def render_html(run: dict) -> str:
     w('<meta charset="utf-8">')
     w('<meta name="viewport" content="width=device-width, initial-scale=1">')
     example_label = " — Example with fictional data" if run.get("example") else ""
-    w(f"<title>Did AI name {_esc(run['brand'])}? — quick scan{_esc(example_label)}</title>")
+    scan_word = "deeper scan" if deep else "quick scan"
+    w(f"<title>Did AI name {_esc(run['brand'])}? — {scan_word}{_esc(example_label)}</title>")
     w(f"<style>{THEME_CSS}{REPORT_CSS}</style>")
     w("</head>")
     w("<body><div class=\"page\">")
@@ -715,7 +928,7 @@ def render_html(run: dict) -> str:
 
     # Header
     w("<header>")
-    w('<p class="kicker">Quick scan · evidence report</p>')
+    w(f'<p class="kicker">{DEPTH_LABEL["deep" if deep else "quick"]} · evidence report</p>')
     w(f"<h1>Did AI name {_esc(run['brand'])}?</h1>")
     w(f'<p class="subject">{_esc(run["category"].capitalize())} in {_esc(run["city"])}, {_esc(run["country"])}'
       + (f" · {_esc(run['website'])}" if run.get("website") else "") + "</p>")
@@ -750,7 +963,8 @@ def render_html(run: dict) -> str:
     compared = stats.get("compared_questions", 0)
     if compared:
         changed = stats.get("changed_questions", 0)
-        across = "the two runs" if run["engines"]["runs_per_question"] > 1 else "engines"
+        rpq = run["engines"]["runs_per_question"]
+        across = "the two runs" if rpq == 2 else ("the runs" if rpq > 1 else "engines")
         w(f'<p class="note">{changed} of {compared} questions got different results across {across}: '
           "the same question can get a different answer each time.</p>")
     w('<ul class="facts">')
@@ -761,9 +975,30 @@ def render_html(run: dict) -> str:
     w("</ul>")
     w("</section>")
 
+    # Previous scans (only when there are earlier runs for the same slug)
+    history = run.get("history") or {}
+    prev_rows = history.get("previous") or []
+    if prev_rows:
+        w("<section>")
+        w("<h2>Previous scans</h2>")
+        comp = history.get("comparison")
+        if comp:
+            w(f'<p class="note">{_esc(comp)}</p>')
+        w('<table><thead><tr><th>Date</th><th>Depth</th><th>Result</th><th>Best position</th></tr></thead><tbody>')
+        for row in prev_rows:
+            depth_lbl = "Deeper" if row["depth"] == "deep" else "Quick"
+            best = f'#{row["best_rank"]}' if row.get("best_rank") else "—"
+            w(f'<tr><td>{_esc(row["date"])}</td><td>{_esc(depth_lbl)}</td>'
+              f'<td>named {_esc(row["named"])} of {_esc(row["total"])}</td><td>{_esc(best)}</td></tr>')
+        w("</tbody></table>")
+        w('<p class="note">Earlier scans of the same business, category and city. Samples are small, '
+          "so read differences between scans with caution.</p>")
+        w("</section>")
+
     # Fix first (section 6.6): right after the headline result
     ff = run.get("fix_first") or {"checked": False, "reason": "no website was given", "findings": []}
     ff_findings = ff.get("findings") or []
+    has_paste = [False]
 
     def finding_block(f: dict, first: bool) -> None:
         w(f'<div class="finding{" first" if first else ""}">')
@@ -772,6 +1007,13 @@ def render_html(run: dict) -> str:
         ev = f.get("evidence") or []
         if ev:
             w("<pre>" + _esc("\n".join(str(x) for x in ev)) + "</pre>")
+        paste = f.get("paste")
+        if paste:
+            has_paste[0] = True
+            w(f'<p class="pastelabel">{_esc(paste["label"])}</p>')
+            w(f"<pre>{_esc(paste['content'])}</pre>")
+            w('<button type="button" class="copy">Copy</button>')
+            w(f'<p class="note">{_esc(paste["note"])}</p>')
         w("</div>")
 
     w("<section>")
@@ -908,7 +1150,16 @@ def render_html(run: dict) -> str:
     w('<div class="method">')
     w(f"<p>{_esc(_method_note(used, skipped))}</p>")
     if used:
-        w(f"<p>Questions asked ({_esc(run['engines']['runs_per_question'])} run(s) per question, "
+        if deep:
+            depth_line = ("This was a deeper scan: 5 questions, each asked 3 times "
+                          "(15 answers planned), so it costs more API credit than a quick scan.")
+            rq = ("3 runs per question" if run["engines"]["runs_per_question"] > 1
+                  else "3 answers per question, spread across the engines")
+        else:
+            depth_line = "This was a quick scan: 3 questions, 6 answers planned."
+            rq = f"{run['engines']['runs_per_question']} run(s) per question"
+        w(f"<p>{_esc(depth_line)}</p>")
+        w(f"<p>Questions asked ({_esc(rq)}, "
           f"{_esc(', '.join(ENGINE_LABEL[e] for e in used))}, web search on, "
           f"location {_esc(run['city'])}, {_esc(run['country'])}). The questions do not contain the brand name "
           "and do not ask the AI to list names.</p>")
@@ -928,13 +1179,35 @@ def render_html(run: dict) -> str:
           "extracts the business names it sees. Code then drops any name that does not appear in the answer text, "
           "drops generic phrases (such as \"emergency dentist\") that are not a specific business, and checks "
           "whether your brand is named.</p>")
-    w("<p>Only successful answers are counted. A quick scan is a small sample: "
-      f"{_esc(stats['total_answers'])} answers. Results can change between runs.</p>")
+    if deep:
+        w(f"<p>Only successful answers are counted. {_esc(stats['total_answers'])} answers is still "
+          "a small sample, even for a deeper scan. Results can change between runs.</p>")
+    else:
+        w("<p>Only successful answers are counted. A quick scan is a small sample: "
+          f"{_esc(stats['total_answers'])} answers. Results can change between runs.</p>")
     w("</div>")
     w("</section>")
 
     w(f"<footer>Generated {_esc(run['generated_at'])} · wall time {run['wall_time_ms']} ms · "
       f"raw run: {_esc(run['files']['json'])}</footer>")
+    if has_paste[0]:
+        # Inline copy buttons (no external files). The page still works with scripts off;
+        # the buttons simply do nothing then.
+        w("<script>\n"
+          "(function () {\n"
+          "  document.querySelectorAll('button.copy').forEach(function (btn) {\n"
+          "    btn.addEventListener('click', function () {\n"
+          "      var pre = btn.previousElementSibling;\n"
+          "      if (!pre || !navigator.clipboard) return;\n"
+          "      navigator.clipboard.writeText(pre.textContent).then(function () {\n"
+          "        var old = btn.textContent;\n"
+          "        btn.textContent = 'Copied';\n"
+          "        setTimeout(function () { btn.textContent = old; }, 1200);\n"
+          "      });\n"
+          "    });\n"
+          "  });\n"
+          "})();\n"
+          "</script>")
     w("</div></body></html>")
     return "\n".join(out)
 
@@ -945,21 +1218,25 @@ def render_html(run: dict) -> str:
 
 def run_scan(brand: str, category: str, city: str, website: str | None = None,
              country: str = "GB", reports_dir: Path | None = None, slug: str | None = None,
-             example: bool = False) -> dict:
+             example: bool = False, depth: str = "quick") -> dict:
+    if depth not in DEPTHS:
+        raise ValueError(f"depth must be one of {DEPTHS}")
     reports_dir = reports_dir or (ROOT / "reports")
     started = time.perf_counter()
+    deep = depth == "deep"
 
     used, skipped = available_engines()
-    plan = build_plan(used, category, city)
-    runs_per_question = 2 if len(used) == 1 else 1
+    plan = build_plan(used, category, city, depth)
+    runs_per_question = (3 if deep else 2) if len(used) == 1 else 1
+    limit_s = depth_limit_s(depth)
 
     # The site check runs in its own thread alongside the engine calls, so it adds no
-    # wall time while the engines are waiting. It is still bounded by the same 15 s limit.
+    # wall time while the engines are waiting. It is still bounded by the same time limit.
     site_exec = cf.ThreadPoolExecutor(max_workers=1)
     site_future = site_exec.submit(check_site, website, category, city)
     try:
-        records, _ask_wall_ms = ask_all(plan, country, city)
-        remaining = max(0.05, HARD_LIMIT_S - (time.perf_counter() - started))
+        records, _ask_wall_ms = ask_all(plan, country, city, depth)
+        remaining = max(0.05, limit_s - (time.perf_counter() - started))
         try:
             site_result = site_future.result(timeout=remaining)
         except cf.TimeoutError:
@@ -976,7 +1253,7 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
     fix_first = build_fix_first(
         site_result, records, reading, brand, website,
         competitor_names=[c["name"] for c in stats["competitors"]],
-        category=category, place=place,
+        category=category, place=place, city=city,
     )
 
     wall_ms = int(round((time.perf_counter() - started) * 1000))
@@ -984,35 +1261,48 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
     html_path = reports_dir / f"{slug}.html"
     json_path = reports_dir / f"{slug}.json"
 
+    # History: read earlier runs for this slug BEFORE saving this one, so the current
+    # run is never compared with itself. Example runs never save (and make_example
+    # patches this loader with a fictional earlier run).
+    previous_runs = load_history_runs(reports_dir, slug)
+    history_view = build_history_view(previous_runs, stats)
+    ts = datetime.now(timezone.utc)
+
     run = {
         "brand": brand,
         "category": category,
         "city": city,
         "country": country,
         "website": website,
+        "depth": depth,
         "example": example,
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at": ts.isoformat(timespec="seconds"),
         "wall_time_ms": wall_ms,
         "engines": {"used": used, "skipped": skipped, "runs_per_question": runs_per_question},
         "questions": [{"question_index": i, "question": t.format(category=category, city=city)}
-                      for i, t in enumerate(QUESTIONS, start=1)],
+                      for i, t in enumerate(DEEP_QUESTIONS if deep else QUESTIONS, start=1)],
         "answers": records,
         "results": list(reading),
         "reading": reading.meta(),
         "stats": stats,
         "fix_first": fix_first,
+        "history": history_view,
         "files": {"html": f"reports/{slug}.html", "json": f"reports/{slug}.json"},
     }
 
     reports_dir.mkdir(parents=True, exist_ok=True)
     html_path.write_text(render_html(run), encoding="utf-8")
     json_path.write_text(json.dumps(run, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not example:
+        save_history_run(reports_dir, slug, run, ts)
     return run
 
 
 def print_summary(run: dict) -> None:
     s = run["stats"]
+    depth = run.get("depth") or "quick"
     print(f"Brand:   {run['brand']} ({run['category']}, {run['city']}, {run['country']})")
+    print(f"Depth:   {depth} ({'5 questions x 3 runs' if depth == 'deep' else '3 questions'})")
     used, skipped = run["engines"]["used"], run["engines"]["skipped"]
     print("Engines: " + (", ".join(used) or "none")
           + f" — {s['attempted']} calls, {run['engines']['runs_per_question']} run(s) per question")
@@ -1037,7 +1327,8 @@ def print_summary(run: dict) -> None:
         print(f"Rough range: {lo}%–{hi}% (95% Wilson interval; rough because the two answers to one question are related)")
     print(f"Uncertain: {s['uncertain']} (not counted)   Timed out: {s['timed_out']}   Errors: {s['errors']}")
     if s.get("compared_questions"):
-        across = "the two runs" if run["engines"]["runs_per_question"] > 1 else "engines"
+        rpq = run["engines"]["runs_per_question"]
+        across = "the two runs" if rpq == 2 else ("the runs" if rpq > 1 else "engines")
         print(f"Different results across {across}: {s['changed_questions']} of {s['compared_questions']} questions")
     print(f"Best rank: {('#' + str(s['best_rank'])) if s['best_rank'] else 'none'}")
     ff = run.get("fix_first") or {"checked": False, "reason": "no website was given", "findings": []}
@@ -1077,9 +1368,12 @@ def main(argv: list[str] | None = None) -> int:
                         help='city or area, e.g. "London" or "Clapham, London"')
     parser.add_argument("--country", default="GB")
     parser.add_argument("--website", default=None, help="brand website or domain (used for matching and reading)")
+    parser.add_argument("--depth", choices=list(DEPTHS), default="quick",
+                        help="quick: 3 questions, 6 answers (default); deep: 5 questions x 3 runs, 15 answers")
     args = parser.parse_args(argv)
 
-    run = run_scan(args.brand, args.category, args.city, website=args.website, country=args.country)
+    run = run_scan(args.brand, args.category, args.city, website=args.website, country=args.country,
+                   depth=args.depth)
     print_summary(run)
     return 0 if run["engines"]["used"] else 2
 

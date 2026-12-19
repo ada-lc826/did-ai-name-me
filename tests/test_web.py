@@ -40,7 +40,8 @@ def start_server(monkeypatch, tmp_path, max_scans=web.MAX_SCANS_PER_START, runne
     calls = []
 
     def fake_web_run_scan(brand, category, city, website=None, **kw):
-        calls.append({"brand": brand, "category": category, "city": city, "website": website})
+        calls.append({"brand": brand, "category": category, "city": city, "website": website,
+                      "depth": kw.get("depth")})
         if runner is not None:
             return runner(brand, category, city, website)
         return _fake_run(monkeypatch, tmp_path, brand, category, city, website)
@@ -167,7 +168,7 @@ def test_scan_trims_input_and_returns_report(server):
     assert status == 200
     assert headers.get("Content-Type", "").startswith("text/html")
     assert calls == [{"brand": "Bright Smile Dental", "category": "dentists",
-                      "city": "Clapham, London", "website": None}]
+                      "city": "Clapham, London", "website": None, "depth": "quick"}]
     assert "Did AI name Bright Smile Dental?" in body
     assert "Not named in these 6 answers" in body
 
@@ -240,6 +241,64 @@ def test_only_one_scan_runs_at_a_time(monkeypatch, tmp_path):
         stop()
     assert result["first"][0] == 200
     assert "Did AI name Bright Smile Dental?" in result["first"][1]
+
+
+def test_home_has_depth_radios_and_waiting_text(server):
+    srv, _ = server
+    status, body, _ = request(srv, "GET", "/")
+    assert status == 200
+    text = html.unescape(body)
+    assert 'type="radio" name="depth" value="quick" checked' in text
+    assert 'type="radio" name="depth" value="deep"' in text
+    assert "Quick: 6 answers, about 15 seconds" in text
+    assert "Deeper: 15 answers, about 40 seconds, costs more API credit" in text
+    assert "Scanning, about 40 seconds..." in body  # button text follows the chosen depth
+
+
+def test_unknown_depth_is_rejected_with_400(server):
+    srv, calls = server
+    status, body, _ = post_scan(srv, {"brand": "Bright Smile Dental", "category": "dentists",
+                                      "city": "London", "depth": "turbo"})
+    assert status == 400
+    assert "Scan depth must be Quick or Deeper." in body
+    assert calls == []
+
+
+def test_deep_depth_is_passed_through(server):
+    srv, calls = server
+    status, body, _ = post_scan(srv, {"brand": "Bright Smile Dental", "category": "dentists",
+                                      "city": "London", "depth": "deep"})
+    assert status == 200
+    assert calls[0]["depth"] == "deep"
+    assert "Did AI name Bright Smile Dental?" in body
+
+
+def test_deep_scan_counts_as_two_against_limit(monkeypatch, tmp_path):
+    srv, calls, stop = start_server(monkeypatch, tmp_path, max_scans=2)
+    try:
+        quick = {"brand": "Bright Smile Dental", "category": "dentists", "city": "London", "depth": "quick"}
+        deep = {**quick, "depth": "deep"}
+        assert post_scan(srv, quick)[0] == 200  # 1 of 2 used
+        status, body, _ = post_scan(srv, deep)  # needs 2 more -> over the limit
+        assert status == 429
+        assert "limit of 2 scans" in body
+        assert post_scan(srv, quick)[0] == 200  # 2 of 2 used
+        assert post_scan(srv, quick)[0] == 429
+        assert len(calls) == 2
+    finally:
+        stop()
+
+
+def test_scan_state_charges_deep_twice():
+    state = web.ScanState(max_scans=3)
+    assert state.try_start() is None
+    state.finish()
+    assert state.try_start(2) is None  # 3 of 3 used
+    state.finish()
+    assert state.try_start() == "limit"
+    state2 = web.ScanState(max_scans=1)
+    assert state2.try_start(2) == "limit"  # a deep scan does not fit at all
+    assert state2.scans_started == 0
 
 
 def test_scan_failure_returns_plain_error_page(monkeypatch, tmp_path):

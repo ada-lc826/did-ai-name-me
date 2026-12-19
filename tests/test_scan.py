@@ -1,5 +1,16 @@
+import json
+import threading
+import time
+
 from geo.reading import Reading
-from geo.scan import QUESTIONS, build_plan, competitor_key, summarise
+from geo.scan import (
+    DEEP_QUESTIONS,
+    QUESTIONS,
+    build_plan,
+    competitor_key,
+    comparison_sentence,
+    summarise,
+)
 
 
 def record(answer_id, engine, *, status="ok", citations=None, question_index=1):
@@ -121,7 +132,8 @@ def test_sources_dedupe_urls_within_domain():
     assert doctify["count"] == 4  # citations across answers: a1 once, a2 twice, a3 once
 
 
-def _fake_scan(monkeypatch, tmp_path, *, website, named_status="not_named", site_result=None):
+def _fake_scan(monkeypatch, tmp_path, *, website, named_status="not_named", site_result=None,
+               brand="Bright Smile Dental", depth="quick"):
     import geo.scan as scan
 
     def fake_engine(question, country, city, timeout_s=12):
@@ -142,8 +154,8 @@ def _fake_scan(monkeypatch, tmp_path, *, website, named_status="not_named", site
              "evidence": ["User-agent: OAI-SearchBot", "Disallow: /", "<script>alert(1)</script>"]},
         ]}
     monkeypatch.setattr(scan, "check_site", lambda w, c, ci: site_result)
-    return scan.run_scan("Bright Smile Dental", "dentists", "Clapham, London", website=website,
-                         reports_dir=tmp_path, slug="t")
+    return scan.run_scan(brand, "dentists", "Clapham, London", website=website,
+                         reports_dir=tmp_path, slug="t", depth=depth)
 
 
 def test_report_has_fix_first_rough_range_and_zero_wording(monkeypatch, tmp_path):
@@ -308,3 +320,199 @@ def test_timed_out_answers_are_not_counted():
     stats = summarise(records, reading, brand="Bright Smile Dental", website=None)
     assert stats["total_answers"] == 1 and stats["named"] == 1
     assert stats["timed_out"] == 1 and stats["errors"] == 1
+
+
+# --- 6. deeper scan ---------------------------------------------------------
+
+def test_deep_plan_is_15_answers_over_5_questions():
+    plan = build_plan(["claude"], "dentists", "Clapham, London", depth="deep")
+    assert len(plan) == 15
+    assert len(DEEP_QUESTIONS) == 5
+    assert sorted({p["question_index"] for p in plan}) == [1, 2, 3, 4, 5]
+    # 3 runs per question with one engine.
+    assert sorted({(p["question_index"], p["run_index"]) for p in plan}) == [
+        (q, r) for q in range(1, 6) for r in range(3)]
+    # 15 answers no matter how many engines are available.
+    for engines in (["openai", "perplexity"], ["openai", "perplexity", "claude"]):
+        plan_multi = build_plan(engines, "dentists", "Clapham, London", depth="deep")
+        assert len(plan_multi) == 15
+        assert len({p["answer_id"] for p in plan_multi}) == 15
+    # Quick is unchanged.
+    assert len(build_plan(["openai", "perplexity"], "dentists", "Clapham, London")) == 6
+
+
+def test_deep_questions_are_unbranded_and_category_neutral():
+    assert DEEP_QUESTIONS[:3] == QUESTIONS
+    for template in DEEP_QUESTIONS[3:]:
+        q = template.format(category="dentists", city="Clapham, London")
+        assert "dentists" in q and "Clapham, London" in q
+        assert "list" not in q.lower()
+        # Same templates work for a non-medical category.
+        assert template.format(category="nail salons", city="Leeds")
+
+
+def test_deep_scan_respects_concurrency_cap(monkeypatch):
+    import geo.scan as scan
+
+    lock = threading.Lock()
+    state = {"now": 0, "max": 0}
+
+    def fake_engine(question, country, city, timeout_s=12):
+        with lock:
+            state["now"] += 1
+            state["max"] = max(state["max"], state["now"])
+        time.sleep(0.2)
+        with lock:
+            state["now"] -= 1
+        return {"engine": "claude", "model": "m", "status": "ok", "text": "Clinic A.",
+                "latency_ms": 200, "citations": []}
+
+    monkeypatch.setattr(scan, "ENGINE_FUNCS", {**scan.ENGINE_FUNCS, "claude": fake_engine})
+    plan = scan.build_plan(["claude"], "dentists", "Clapham, London", depth="deep")
+    records, _ = scan.ask_all(plan, "GB", "Clapham, London", depth="deep")
+    assert len(records) == 15
+    assert all(r["status"] == "ok" for r in records)
+    assert state["max"] == scan.MAX_CONCURRENT_CALLS == 6
+
+
+def test_deep_scan_report_states_depth_and_small_sample(monkeypatch, tmp_path):
+    run = _fake_scan(monkeypatch, tmp_path, website=None, depth="deep",
+                     site_result={"checked": False, "reason": "no website was given", "findings": []})
+    html = (tmp_path / "t.html").read_text(encoding="utf-8")
+    assert run["depth"] == "deep"
+    assert len(run["answers"]) == 15 and len(run["questions"]) == 5
+    assert "Not named in these 15 answers" in html
+    assert "Deeper scan · evidence report" in html
+    assert "This was a deeper scan: 5 questions, each asked 3 times" in html
+    assert "15 answers is still a small sample" in html
+    assert "A quick scan is a small sample" not in html
+    assert "got different results across the runs" in html
+
+
+# --- 7. history -------------------------------------------------------------
+
+def test_history_is_saved_and_previous_scan_is_shown(monkeypatch, tmp_path):
+    first = _fake_scan(monkeypatch, tmp_path, website=None, named_status="named",
+                       site_result={"checked": False, "reason": "no website was given", "findings": []})
+    first_html = (tmp_path / "t.html").read_text(encoding="utf-8")
+    assert "Previous scans" not in first_html  # no earlier run -> no section
+    assert first["history"] == {"previous": [], "comparison": None}
+
+    _fake_scan(monkeypatch, tmp_path, website=None, named_status="named",
+               site_result={"checked": False, "reason": "no website was given", "findings": []})
+    history_files = list((tmp_path / "history" / "t").glob("*.json"))
+    assert len(history_files) == 2
+    second_html = (tmp_path / "t.html").read_text(encoding="utf-8")
+    assert "<h2>Previous scans</h2>" in second_html
+    assert "No clear change: 6 of 6 then, 6 of 6 now. With samples this small, a difference like this can be chance." in second_html
+    assert "named 6 of 6" in second_html
+    assert "#1" in second_html
+    assert ">Quick<" in second_html
+    # The section sits after the result card and before "Fix first".
+    assert second_html.index("Result</p>") < second_html.index("Previous scans") < second_html.index("<h2>Fix first</h2>")
+
+
+def test_history_shows_at_most_last_five(monkeypatch, tmp_path):
+    import geo.scan as scan
+
+    reports = tmp_path
+    slug = "t"
+    for i in range(7):
+        prev = {"generated_at": f"2026-11-0{i + 1}T09:00:00+00:00", "depth": "quick",
+                "stats": {"named": i, "total_answers": 6, "best_rank": 1}}
+        scan.save_history_run(reports, slug, prev, scan.datetime(2026, 11, i + 1, 9, 0, 0, tzinfo=scan.timezone.utc))
+    loaded = scan.load_history_runs(reports, slug)
+    view = scan.build_history_view(loaded, {"named": 6, "total_answers": 6, "best_rank": 1})
+    assert len(view["previous"]) == 5
+    assert [r["named"] for r in view["previous"]] == [6, 5, 4, 3, 2]  # newest first
+    # Compared with the most recent earlier run (6 of 6 -> 6 of 6).
+    assert view["comparison"].startswith("No clear change: 6 of 6 then, 6 of 6 now.")
+
+
+def test_comparison_sentences_overlap_more_less():
+    def run(named, total):
+        return {"stats": {"named": named, "total_answers": total}}
+
+    overlap = comparison_sentence(run(2, 6), run(3, 6))
+    assert overlap == ("No clear change: 2 of 6 then, 3 of 6 now. With samples this small, "
+                       "a difference like this can be chance.")
+
+    more = comparison_sentence(run(0, 6), run(6, 6))
+    assert more == "Named more often: 0 of 6 then, 6 of 6 now."
+
+    less = comparison_sentence(run(6, 6), run(0, 6))
+    assert less == "Named less often: 6 of 6 then, 0 of 6 now."
+
+    for sentence in (overlap, more, less):
+        assert "worked" not in sentence.lower()
+    assert comparison_sentence(run(0, 0), run(3, 6)) is None
+
+
+# --- 8. paste-ready fixes ---------------------------------------------------
+
+def _finding_fix(monkeypatch, tmp_path, finding, brand="Bright Smile Dental"):
+    site_result = {"checked": True, "reason": None, "findings": [finding]}
+    run = _fake_scan(monkeypatch, tmp_path, website="https://brightsmile.example", brand=brand,
+                     site_result=site_result)
+    return run, (tmp_path / "t.html").read_text(encoding="utf-8")
+
+
+def test_json_ld_paste_is_valid_json_with_brand_and_placeholders(monkeypatch, tmp_path):
+    finding = {"rule": "no_structured_data", "text": "No JSON-LD.", "evidence": ["No JSON-LD blocks found."]}
+    run, html = _finding_fix(monkeypatch, tmp_path, finding)
+    paste = next(f for f in run["fix_first"]["findings"] if f["rule"] == "no_structured_data")["paste"]
+    content = paste["content"]
+    assert content.startswith('<script type="application/ld+json">\n')
+    assert content.endswith("\n</script>")
+    data = json.loads(content.split("\n", 1)[1].rsplit("\n", 1)[0])  # valid JSON
+    assert data["@type"] == "LocalBusiness"
+    assert data["name"] == "Bright Smile Dental"
+    assert data["url"] == "https://brightsmile.example"
+    assert data["address"]["addressLocality"] == "Clapham, London"
+    assert data["address"]["streetAddress"] == "REPLACE: street address"
+    assert data["telephone"] == "REPLACE: phone"
+    assert "REPLACE:" in content
+    # Never invent an address, phone, rating or opening hours.
+    assert "rating" not in content.lower() and "openingHours" not in content
+    assert "REPLACE" not in data["name"]
+    # Shown escaped in the page, with a Copy button and the may-help note.
+    assert "&lt;script type=&quot;application/ld+json&quot;&gt;" in html
+    assert '<script type="application/ld+json">' not in html
+    assert 'class="copy"' in html
+    assert "navigator.clipboard" in html
+    assert "This may help; we cannot promise" in html
+
+
+def test_json_ld_paste_is_html_escaped_for_hostile_brand(monkeypatch, tmp_path):
+    brand = 'Evil <b>Dental</b> "Quoted"'
+    finding = {"rule": "no_structured_data", "text": "No JSON-LD.", "evidence": ["No JSON-LD blocks found."]}
+    run, html = _finding_fix(monkeypatch, tmp_path, finding, brand=brand)
+    paste = next(f for f in run["fix_first"]["findings"] if f["rule"] == "no_structured_data")["paste"]
+    data = json.loads(paste["content"].split("\n", 1)[1].rsplit("\n", 1)[0])
+    assert data["name"] == brand  # the snippet itself keeps the real name
+    assert "Evil <b>Dental</b>" not in html
+    assert "Evil &lt;b&gt;Dental&lt;/b&gt; &quot;Quoted&quot;" in html
+
+
+def test_robots_paste_shows_blocking_and_replacement_lines(monkeypatch, tmp_path):
+    finding = {"rule": "robots_blocked", "text": "robots.txt blocks OAI-SearchBot.",
+               "evidence": ["--- OAI-SearchBot ---", "User-agent: OAI-SearchBot", "Disallow: /"]}
+    run, html = _finding_fix(monkeypatch, tmp_path, finding)
+    paste = next(f for f in run["fix_first"]["findings"] if f["rule"] == "robots_blocked")["paste"]
+    content = paste["content"]
+    assert "User-agent: OAI-SearchBot\nDisallow: /" in content  # exact blocking lines found
+    assert "User-agent: OAI-SearchBot\nAllow: /" in content  # lines to use instead
+    assert "only covers the search crawlers" in paste["note"]
+    assert "you decide" in paste["note"]
+    assert "This may help; we cannot promise" in paste["note"]
+
+
+def test_example_sentence_paste_for_thin_html_and_no_what_where(monkeypatch, tmp_path):
+    for rule in ("thin_html", "no_what_where"):
+        finding = {"rule": rule, "text": "Something to fix.", "evidence": ["detail"]}
+        run, html = _finding_fix(monkeypatch, tmp_path, finding)
+        paste = next(f for f in run["fix_first"]["findings"] if f["rule"] == rule)["paste"]
+        assert paste["content"] == "Bright Smile Dental is a dentist in Clapham, London."
+        assert "example" in paste["note"].lower() and "adapt" in paste["note"].lower()
+        assert "This may help; we cannot promise" in paste["note"]
+        assert "Bright Smile Dental is a dentist in Clapham, London." in html
