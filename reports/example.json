@@ -5,8 +5,8 @@
   "country": "GB",
   "website": "https://brightsmile.example",
   "example": true,
-  "generated_at": "2026-12-19T02:16:10+00:00",
-  "wall_time_ms": 23,
+  "generated_at": "2026-12-19T14:53:49+00:00",
+  "wall_time_ms": 8,
   "engines": {
     "used": [
       "openai",

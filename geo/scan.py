@@ -575,6 +575,110 @@ def _method_note(used: list[str], skipped: list[str]) -> str:
     return first
 
 
+THEME_CSS = """
+  :root {
+    --bg: #fbfbfc; --wash: #f4f5f8; --ink: #0e0f12; --muted: #5d6679; --line: #e4e7ee;
+    --panel: #ffffff; --accent: #0b7a52; --accent-soft: #e6f5ee; --warn: #8a5a00; --warn-soft: #fdf4dd;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif;
+    --sans: Inter, "Segoe UI", system-ui, -apple-system, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .04), 0 10px 30px rgba(16, 24, 40, .06);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--sans);
+    -webkit-font-smoothing: antialiased; }
+  h1 { font: 400 46px/1.08 var(--serif); letter-spacing: -.025em; margin: 0 0 14px; text-wrap: balance; }
+  .kicker { display: inline-block; font: 500 12px/1 var(--sans); letter-spacing: .02em; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 7px 12px; margin: 0 0 20px; }
+  a { color: var(--ink); text-decoration: underline; text-decoration-color: #b9c0cf; text-underline-offset: 3px; }
+  a:hover { color: var(--accent); text-decoration-color: currentColor; }
+  a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible {
+    outline: 2px solid var(--ink); outline-offset: 2px; border-radius: 6px; }
+  footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--line);
+    font: 12px/1.6 var(--mono); color: var(--muted); overflow-wrap: anywhere; }
+  @media (max-width: 600px) { h1 { font-size: 34px; } }
+"""
+
+REPORT_CSS = """
+  .page { max-width: 960px; margin: 0 auto; padding: 56px 24px 80px; }
+  header { margin-bottom: 28px; }
+  .subject { margin: 0; color: var(--muted); font-size: 17px; }
+  h2 { font: 400 28px/1.2 var(--serif); letter-spacing: -.015em; margin: 60px 0 14px; }
+  h3 { font: 600 15px/1.4 var(--sans); margin: 26px 0 10px; }
+  section.result { background: var(--panel); border: 1px solid var(--line); border-radius: 22px;
+    padding: 28px 28px 24px; box-shadow: var(--shadow); }
+  section.result .kicker { background: var(--wash); border-color: transparent; margin-bottom: 14px; }
+  .headline { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin: 0 0 6px; }
+  .headline .big { font: 400 40px/1.1 var(--serif); letter-spacing: -.02em; }
+  .headline .sub { font: 500 13px/1 var(--sans); color: var(--accent); background: var(--accent-soft);
+    border-radius: 999px; padding: 7px 12px; }
+  .dots { display: flex; gap: 8px; margin: 14px 0 18px; }
+  .dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid #c3c9d6; background: transparent; }
+  .dot.named { background: var(--accent); border-color: var(--accent); }
+  .dot.uncertain { border-color: var(--warn); border-style: dotted; }
+  .dot.na { border-style: dashed; }
+  .note { color: var(--muted); font-size: 14.5px; margin: 6px 0; }
+  .facts { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 0; padding: 0; list-style: none;
+    font: 13px/1.4 var(--sans); color: var(--muted); }
+  .facts li { background: var(--wash); border-radius: 999px; padding: 7px 13px; }
+  .facts strong { color: var(--ink); font-weight: 600; }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--panel); font-size: 14.5px;
+    border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  th, td { padding: 12px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
+  tr:last-child > td { border-bottom: 0; }
+  th { font: 600 12.5px/1.4 var(--sans); color: var(--muted); background: var(--wash); }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td { overflow-wrap: break-word; }
+  .q { width: 38%; }
+  .q .qn { font: 600 12px/1.4 var(--mono); color: var(--muted); display: block; margin-bottom: 3px; }
+  details.cell + details.cell { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+  details.cell > summary { cursor: pointer; list-style: none; display: block; border-radius: 10px; }
+  details.cell > summary::-webkit-details-marker { display: none; }
+  .state { display: inline-block; font: 600 13px/1 var(--sans); padding: 7px 12px; border-radius: 999px;
+    background: var(--wash); color: var(--ink); }
+  .state::after { content: "  +"; color: var(--muted); font-weight: 400; white-space: pre; }
+  details.cell[open] .state::after { content: "  \\2013"; }
+  .named .state { background: var(--accent-soft); color: var(--accent); }
+  .uncertain .state { background: var(--warn-soft); color: var(--warn); }
+  .na .state { background: transparent; color: var(--muted); box-shadow: inset 0 0 0 1px var(--line); }
+  details.cell > summary:hover .state { box-shadow: inset 0 0 0 1px #c3c9d6; }
+  .meta { display: block; font: 12px/1.5 var(--mono); color: var(--muted); margin-top: 6px; }
+  .answer { margin-top: 12px; padding: 14px 16px; background: var(--wash); border-radius: 12px; }
+  .answer .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14.5px; }
+  .answer h4 { margin: 14px 0 6px; font: 600 12.5px/1.4 var(--sans); color: var(--muted); }
+  .answer h4:first-child { margin-top: 0; }
+  .answer ol { margin: 0; padding-left: 20px; font-size: 14px; }
+  .answer li { margin: 3px 0; overflow-wrap: anywhere; }
+  .badge { display: inline-block; border: 1px solid var(--line); background: var(--panel); border-radius: 999px;
+    padding: 7px 13px; font: 12px/1.5 var(--mono); margin: 0 0 12px; }
+  .badge strong { font-weight: 600; }
+  .method { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px;
+    font-size: 15px; }
+  .method p { margin: 0 0 10px; }
+  .method p:last-child { margin-bottom: 0; }
+  .empty { color: var(--muted); background: var(--wash); border-radius: 12px; padding: 14px 16px; }
+  .example-banner { background: var(--warn-soft); color: var(--warn); border-radius: 12px; padding: 12px 16px;
+    margin: 0 0 28px; font: 500 14px/1.5 var(--sans); }
+  .finding { background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+    padding: 18px 20px; margin: 0 0 12px; }
+  .finding.first { border-color: var(--ink); box-shadow: var(--shadow); padding: 22px 24px; }
+  .finding.first > p:not(.rule) { font-size: 18px; line-height: 1.5; }
+  .finding p { margin: 0 0 10px; }
+  .finding .rule { display: inline-block; font: 500 12px/1 var(--mono); color: var(--muted);
+    background: var(--wash); border-radius: 999px; padding: 6px 10px; margin: 0 0 12px; }
+  .finding pre { margin: 6px 0 0; padding: 12px 14px; background: var(--wash); border-radius: 10px;
+    font: 12.5px/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  @media (max-width: 700px) {
+    .page { padding-top: 32px; } .headline .big { font-size: 32px; } section.result { padding: 22px 20px; }
+    table.matrix, table.matrix thead, table.matrix tbody,
+    table.matrix th, table.matrix td, table.matrix tr { display: block; width: 100%; }
+    table.matrix thead { display: none; }
+    table.matrix td::before { content: attr(data-engine); display: block; font: 600 12px/1.4 var(--sans);
+      color: var(--muted); margin-bottom: 6px; }
+    table.matrix td.q::before { content: none; } }
+"""
+
+
 def render_html(run: dict) -> str:
     stats = run["stats"]
     reading_meta = run["reading"]
@@ -601,81 +705,7 @@ def render_html(run: dict) -> str:
     w('<meta name="viewport" content="width=device-width, initial-scale=1">')
     example_label = " — Example with fictional data" if run.get("example") else ""
     w(f"<title>Did AI name {_esc(run['brand'])}? — quick scan{_esc(example_label)}</title>")
-    w("""<style>
-  :root {
-    --bg: #faf9f6; --ink: #1b1b1b; --muted: #5f5c57; --line: #d9d5cd;
-    --panel: #ffffff; --accent: #0b6e4f; --accent-soft: #e6f2ec;
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-    font: 15px/1.55 Georgia, "Times New Roman", serif; }
-  .page { max-width: 980px; margin: 0 auto; padding: 40px 24px 72px; }
-  header { border-bottom: 2px solid var(--ink); padding-bottom: 18px; margin-bottom: 28px; }
-  .kicker { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .14em;
-    text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
-  h1 { font-size: 34px; line-height: 1.15; margin: 0 0 10px; font-weight: 700; }
-  h2 { font-size: 20px; margin: 40px 0 12px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
-  .subject { margin: 0; color: var(--muted); }
-  .headline { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin: 6px 0 4px; }
-  .headline .big { font-size: 30px; font-weight: 700; }
-  .headline .sub { color: var(--muted); }
-  .facts { display: flex; flex-wrap: wrap; gap: 10px 28px; margin: 14px 0 0; padding: 0; list-style: none;
-    font: 13px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
-  .facts strong { color: var(--ink); font-weight: 600; }
-  table { width: 100%; border-collapse: collapse; background: var(--panel); font-size: 14px; }
-  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
-  th { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .08em;
-    text-transform: uppercase; color: var(--muted); background: #f3f1ec; }
-  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .q { width: 38%; }
-  .q .qn { font: 600 11px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); display: block; margin-bottom: 2px; }
-  details.cell { border: 0; }
-  details.cell > summary { cursor: pointer; list-style: none; display: block; }
-  details.cell > summary::-webkit-details-marker { display: none; }
-  .state { display: inline-block; font: 600 13px/1.4 ui-monospace, Consolas, monospace; padding: 1px 0; }
-  .state::after { content: " +"; color: var(--muted); font-weight: 400; }
-  details.cell[open] .state::after { content: " –"; }
-  .named .state { color: var(--accent); }
-  .uncertain .state { color: var(--muted); font-style: italic; }
-  .notnamed .state { color: var(--ink); }
-  .na .state { color: var(--muted); }
-  .named > summary { background: var(--accent-soft); margin: -8px -10px; padding: 8px 10px; }
-  .meta { display: block; font: 12px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); margin-top: 2px; }
-  .answer { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); }
-  .answer .text { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; }
-  .answer h4 { margin: 12px 0 4px; font: 600 11px/1.4 ui-monospace, Consolas, monospace;
-    letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
-  .answer ol { margin: 0; padding-left: 20px; font-size: 13px; }
-  .answer li { margin: 2px 0; overflow-wrap: anywhere; }
-  a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
-  a:hover { color: var(--accent); }
-  .badge { display: inline-block; border: 1px solid var(--line); background: var(--panel);
-    padding: 6px 10px; font: 12px/1.5 ui-monospace, Consolas, monospace; margin: 0 0 12px; }
-  .badge strong { font-weight: 600; }
-  .note { color: var(--muted); font-size: 14px; }
-  .method { background: var(--panel); border: 1px solid var(--line); padding: 16px 18px; }
-  .method p { margin: 0 0 8px; }
-  .method p:last-child { margin-bottom: 0; }
-  .empty { color: var(--muted); font-style: italic; }
-  .example-banner { border: 2px solid var(--ink); background: var(--panel); padding: 10px 14px;
-    margin: 0 0 24px; font: 600 13px/1.5 ui-monospace, Consolas, monospace; letter-spacing: .02em; }
-  h3 { font-size: 15px; margin: 22px 0 8px; }
-  .finding { background: var(--panel); border: 1px solid var(--line); padding: 12px 14px; margin: 0 0 12px; }
-  .finding.first { border: 2px solid var(--ink); }
-  .finding p { margin: 0 0 8px; }
-  .finding .rule { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .08em;
-    text-transform: uppercase; color: var(--muted); margin: 0 0 4px; }
-  .finding pre { margin: 6px 0 0; padding: 8px 10px; background: #f3f1ec; border: 1px solid var(--line);
-    font: 12px/1.5 ui-monospace, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
-  footer { margin-top: 44px; padding-top: 12px; border-top: 1px solid var(--line);
-    font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
-  @media (max-width: 700px) { table.matrix, table.matrix thead, table.matrix tbody,
-    table.matrix th, table.matrix td, table.matrix tr { display: block; width: 100%; }
-    table.matrix thead { display: none; } table.matrix td { border-top: 0; }
-    table.matrix td:first-child { border-top: 1px solid var(--line); }
-    table.matrix td::before { content: attr(data-engine); display: block; font: 600 10px/1.4 ui-monospace, Consolas, monospace;
-      letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin-bottom: 2px; } }
-</style>""")
+    w(f"<style>{THEME_CSS}{REPORT_CSS}</style>")
     w("</head>")
     w("<body><div class=\"page\">")
 
@@ -685,7 +715,7 @@ def render_html(run: dict) -> str:
 
     # Header
     w("<header>")
-    w('<p class="kicker">Quick scan · lab report</p>')
+    w('<p class="kicker">Quick scan · evidence report</p>')
     w(f"<h1>Did AI name {_esc(run['brand'])}?</h1>")
     w(f'<p class="subject">{_esc(run["category"].capitalize())} in {_esc(run["city"])}, {_esc(run["country"])}'
       + (f" · {_esc(run['website'])}" if run.get("website") else "") + "</p>")
@@ -693,7 +723,7 @@ def render_html(run: dict) -> str:
 
     # Headline
     n_named, n_total = stats["named"], stats["total_answers"]
-    w("<section>")
+    w('<section class="result">')
     w('<p class="kicker">Result</p>')
     if n_named == 0:
         headline = f"Not named in these {n_total} answers"
@@ -702,6 +732,13 @@ def render_html(run: dict) -> str:
     w(f'<div class="headline"><span class="big">{_esc(headline)}</span>'
       + (f'<span class="sub">best position #{stats["best_rank"]}</span>' if stats["best_rank"] else "")
       + "</div>")
+    # One dot per answer asked, in question order. Decorative: the headline text carries the count.
+    dots = []
+    for r in sorted(records, key=lambda r: (r["question_index"], r["engine"], r["run_index"])):
+        dot_cls, dot_label = _cell_state(r, read_by_id.get(r["answer_id"]), code_only)
+        dots.append(f'<span class="dot {dot_cls}" title="{_esc(dot_label)}"></span>')
+    if dots:
+        w('<div class="dots" aria-hidden="true">' + "".join(dots) + "</div>")
     wilson = stats.get("wilson")
     if wilson:
         lo, hi = round(wilson["low"] * 100), round(wilson["high"] * 100)

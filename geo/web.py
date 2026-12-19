@@ -24,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from geo.scan import ROOT, render_html, run_scan
+from geo.scan import ROOT, THEME_CSS, render_html, run_scan
 
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
@@ -81,36 +81,34 @@ class ScanState:
 # HTML
 # --------------------------------------------------------------------------- #
 
-BASE_CSS = """
-  :root { --bg: #faf9f6; --ink: #1b1b1b; --muted: #5f5c57; --line: #d9d5cd;
-    --panel: #ffffff; --accent: #0b6e4f; }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--ink);
-    font: 15px/1.55 Georgia, "Times New Roman", serif; }
-  .page { max-width: 720px; margin: 0 auto; padding: 40px 24px 72px; }
-  header { border-bottom: 2px solid var(--ink); padding-bottom: 18px; margin-bottom: 26px; }
-  .kicker { font: 600 11px/1.4 ui-monospace, Consolas, monospace; letter-spacing: .14em;
-    text-transform: uppercase; color: var(--muted); margin: 0 0 8px; }
-  h1 { font-size: 34px; line-height: 1.15; margin: 0 0 10px; font-weight: 700; }
-  .sub { color: var(--muted); margin: 0; font-size: 17px; }
-  form { background: var(--panel); border: 1px solid var(--line); padding: 20px 20px 22px; }
-  label { display: block; font: 600 11px/1.4 ui-monospace, Consolas, monospace;
-    letter-spacing: .08em; text-transform: uppercase; color: var(--muted); margin: 0 0 4px; }
-  .field { margin: 0 0 16px; }
-  input[type=text] { width: 100%; padding: 9px 10px; font: 16px/1.4 Georgia, serif;
-    color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 0; }
-  input[type=text]:focus { outline: 2px solid var(--ink); outline-offset: 1px; }
-  .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 4px; }
-  button { font: 600 15px/1.4 Georgia, serif; color: var(--bg); background: var(--ink);
-    border: 1px solid var(--ink); padding: 10px 18px; cursor: pointer; }
-  button:disabled { opacity: .6; cursor: default; }
-  .notice { border: 1px solid var(--ink); background: var(--panel); padding: 10px 14px;
-    margin: 0 0 18px; font-size: 14px; }
-  .honesty { margin: 22px 0 10px; font-size: 14px; color: var(--ink); }
-  a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
-  a:hover { color: var(--accent); }
-  footer { margin-top: 40px; padding-top: 12px; border-top: 1px solid var(--line);
-    font: 12px/1.5 ui-monospace, Consolas, monospace; color: var(--muted); }
+BASE_CSS = THEME_CSS + """
+  .page { max-width: 640px; margin: 0 auto; padding: 72px 24px 80px; }
+  header { text-align: center; margin-bottom: 36px; }
+  .sub { color: var(--muted); margin: 0 auto; font-size: 18px; line-height: 1.55; max-width: 520px;
+    text-wrap: pretty; }
+  form { background: var(--panel); border: 1px solid var(--line); border-radius: 22px;
+    padding: 26px 26px 28px; box-shadow: var(--shadow); }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+  @media (max-width: 560px) { .row { grid-template-columns: 1fr; } .page { padding-top: 40px; } }
+  label { display: block; font: 600 13.5px/1.4 var(--sans); color: var(--ink); margin: 0 0 6px; }
+  .field { margin: 0 0 18px; }
+  input[type=text] { width: 100%; padding: 12px 14px; font: 16px/1.4 var(--sans); color: var(--ink);
+    background: var(--wash); border: 1px solid transparent; border-radius: 12px;
+    transition: border-color .15s, background .15s; }
+  input[type=text]:hover { border-color: var(--line); }
+  input[type=text]:focus { outline: none; background: var(--panel); border-color: var(--ink); }
+  .hint { display: block; color: var(--muted); font-size: 13px; margin-top: 6px; }
+  button { width: 100%; font: 600 16px/1.2 var(--sans); color: #fff; background: var(--ink);
+    border: 0; border-radius: 999px; padding: 15px 22px; margin-top: 4px; cursor: pointer;
+    transition: transform .08s, background .15s; }
+  button:hover { background: #2a2c33; }
+  button:active { transform: scale(.99); }
+  button:disabled { background: #8b93a4; cursor: default; }
+  .notice { background: var(--warn-soft); color: var(--warn); border-radius: 12px; padding: 12px 16px;
+    margin: 0 0 18px; font-size: 14.5px; }
+  .honesty { margin: 26px auto 10px; font-size: 14.5px; color: var(--muted); text-align: center; max-width: 520px; }
+  .more { text-align: center; margin: 0; font-size: 15px; }
+  footer { text-align: center; }
   ul.errors { margin: 8px 0 16px; padding-left: 20px; }
 """
 
@@ -159,14 +157,16 @@ def render_home(state: ScanState) -> str:
     <label for="brand">Business name</label>
     <input type="text" id="brand" name="brand" maxlength="{MAX_TEXT_LEN}" required>
   </div>
+  <div class="row">
   <div class="field">
     <label for="category">What you do (plural, e.g. dentists)</label>
-    <input type="text" id="category" name="category" maxlength="{MAX_TEXT_LEN}" required>
+    <input type="text" id="category" name="category" maxlength="{MAX_TEXT_LEN}" placeholder="dentists" required>
   </div>
   <div class="field">
     <label for="city">City or area</label>
-    <input type="text" id="city" name="city" maxlength="{MAX_TEXT_LEN}" required>
+    <input type="text" id="city" name="city" maxlength="{MAX_TEXT_LEN}" placeholder="Clapham, London" required>
     <span class="hint">For example: London, or Clapham, London</span>
+  </div>
   </div>
   <div class="field">
     <label for="website">Website (optional)</label>
@@ -193,14 +193,14 @@ def render_home(state: ScanState) -> str:
 """
     body = f"""
 <header>
-  <p class="kicker">Quick scan · lab report</p>
+  <p class="kicker">Quick scan · about 15 seconds</p>
   <h1>Did AI name you?</h1>
   <p class="sub">{html.escape(SUBLINE, quote=True)}</p>
 </header>
 {notice_html}
 {form}
 <p class="honesty">{html.escape(HONESTY_LINE, quote=True)}</p>
-<p><a href="/example">See a fictional example report</a></p>
+<p class="more"><a href="/example">See a fictional example report</a></p>
 <footer>Scans run on this machine only (127.0.0.1). One scan at a time, up to {max_scans} scans per server start.</footer>
 """
     return _page("Did AI name you?", body, script=script)

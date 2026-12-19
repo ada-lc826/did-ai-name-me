@@ -140,5 +140,5 @@ The same codebase is entered in the **Fireworks Ultra-fast Buildathon**.
 - Idea and research drafted 13 Dec 2026.
 - Project folder, `.env.example`, `.gitignore` and the step prompts in `NEXUS-PROMPTS.md` set up 16 Dec 2026.
 - All code written and committed 18 Dec 2026.
-- AI tools used: Claude Code (via Fireworks Nexus, Nexus Auto) to write the code, and Claude Code in the Claude desktop app to write the step prompts, review each step, run live checks and correct this README.
+- AI tools used: Claude Code (via Fireworks Nexus, Nexus Auto) to write the code, and Claude Code in the Claude desktop app to write the step prompts, review each step, run live checks, correct this README and restyle the report and form pages (CSS and small markup changes, 19 Dec; that commit is not tagged `[built via Nexus]`).
 - Models in the product: Claude API (with web search on), plus Perplexity, OpenAI and Nebius when their keys are set.
