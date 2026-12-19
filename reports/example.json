@@ -5,8 +5,8 @@
   "country": "GB",
   "website": "https://brightsmile.example",
   "example": true,
-  "generated_at": "2026-12-18T23:18:33+00:00",
-  "wall_time_ms": 10,
+  "generated_at": "2026-12-19T02:16:10+00:00",
+  "wall_time_ms": 23,
   "engines": {
     "used": [
       "openai",
@@ -269,6 +269,7 @@
       {
         "domain": "directory.example",
         "count": 5,
+        "kind": "directory / other",
         "links": [
           {
             "url": "https://directory.example/clinic-a",
@@ -285,6 +286,7 @@
       {
         "domain": "reviews.example",
         "count": 4,
+        "kind": "directory / other",
         "links": [
           {
             "url": "https://reviews.example/top-clinics-clapham",
@@ -310,7 +312,7 @@
       },
       {
         "rule": "cited_elsewhere",
-        "text": "AI answers that did not name you often cited directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing on these sites may help.",
+        "text": "AI answers that did not name you often cited these directory or review sites: directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing there may help.",
         "evidence": [
           "directory.example — cited in 3 of 3 answers that did not name you",
           "https://directory.example/clinic-a",

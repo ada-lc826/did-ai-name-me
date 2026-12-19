@@ -32,7 +32,14 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 
 from geo.engines import ask_claude, ask_openai, ask_perplexity
-from geo.reading import brand_candidates, is_generic_name, normalise, read_answers
+from geo.reading import (
+    GENERIC_DESCRIPTORS,
+    brand_candidates,
+    category_words,
+    is_generic_name,
+    normalise,
+    read_answers,
+)
 from geo.sitecheck import check_site, order_findings
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -203,6 +210,83 @@ def canonical_competitor_key(key: str, place_words: set[str]) -> str:
     return " ".join(kept) if kept else key
 
 
+# How a cited source domain relates to the scan (shown in "Websites AI cited").
+SITE_KIND_YOU = "your site"
+SITE_KIND_BUSINESS = "a named business's site"
+SITE_KIND_DIRECTORY = "directory / other"
+
+
+def _compact(text: str) -> str:
+    """Lowercase letters and digits only, no spaces or punctuation."""
+    return "".join(normalise(text).split())
+
+
+def _name_match_forms(name: str, generic_words: set[str]) -> list[str]:
+    """Compact forms of a business name: all words, and with generic/category/place words removed."""
+    tokens = normalise(name).split()
+    if not tokens:
+        return []
+    forms: list[str] = []
+    full = "".join(tokens)
+    core = "".join(t for t in tokens if t not in generic_words)
+    for f in (full, core):
+        if f and f not in forms:
+            forms.append(f)
+    return forms
+
+
+def _compact_match(a: str, b: str) -> bool:
+    """Equal, or one contains the other. Very short strings only match exactly."""
+    if not a or not b:
+        return False
+    if a == b:
+        return len(a) >= 3
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 4 and shorter in longer
+
+
+def _site_generic_words(category: str | None, place: str | None) -> set[str]:
+    return (
+        set(GENERIC_DESCRIPTORS)
+        | category_words(category)
+        | set(normalise(place or "").split())
+        | set(HONORIFICS)
+    )
+
+
+def _website_registrable(website: str | None) -> str:
+    w = (website or "").strip()
+    if not w:
+        return ""
+    if not re.match(r"^[a-z][a-z0-9+.-]*://", w, re.I):
+        w = "https://" + w
+    try:
+        parsed = urlparse(w)
+    except ValueError:
+        return ""
+    return registrable_domain_name(parsed.netloc or parsed.path)
+
+
+def classify_source_domain(domain: str, brand: str, brand_website: str | None,
+                           competitor_names: list[str] | None, category: str | None = None,
+                           place: str | None = None) -> str:
+    """Say whether a cited domain is the brand's site, a named business's site, or a directory."""
+    reg = registrable_domain_name(domain)
+    dom_compact = "".join(reg.split())
+    if not dom_compact:
+        return SITE_KIND_DIRECTORY
+    brand_site = _website_registrable(brand_website)
+    if brand_site and reg == brand_site:
+        return SITE_KIND_YOU
+    generic = _site_generic_words(category, place)
+    if any(_compact_match(dom_compact, form) for form in _name_match_forms(brand, generic)):
+        return SITE_KIND_YOU
+    for name in competitor_names or []:
+        if any(_compact_match(dom_compact, form) for form in _name_match_forms(name, generic)):
+            return SITE_KIND_BUSINESS
+    return SITE_KIND_DIRECTORY
+
+
 def summarise(records: list[dict], reading, brand: str, website: str | None,
               category: str | None = None, place: str | None = None) -> dict:
     by_id = {r["answer_id"]: r for r in records}
@@ -301,8 +385,14 @@ def summarise(records: list[dict], reading, brand: str, website: str | None,
             if url not in urls:
                 urls.add(url)
                 domain_links.setdefault(dom, []).append({"url": url, "title": c.get("title"), "engine": r["engine"]})
+    competitor_names = [c["name"] for c in competitors]
     sources = [
-        {"domain": d, "count": c, "links": domain_links[d]}
+        {
+            "domain": d,
+            "count": c,
+            "kind": classify_source_domain(d, brand, website, competitor_names, category, place),
+            "links": domain_links[d],
+        }
         for d, c in sorted(domain_count.items(), key=lambda kv: (-kv[1], kv[0]))
     ]
 
@@ -356,8 +446,13 @@ def wilson_interval(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
 # --------------------------------------------------------------------------- #
 
 def cited_elsewhere_finding(records: list[dict], reading, brand: str, website: str | None = None,
-                            top: int = 3, max_urls: int = 6) -> dict | None:
-    """Design rule 4: domains cited in answers that did NOT name the brand, top 3."""
+                            *, competitor_names: list[str] | None = None, category: str | None = None,
+                            place: str | None = None, top: int = 3, max_urls: int = 6) -> dict | None:
+    """Design rule 4: directory/review domains cited in answers that did NOT name the brand, top 3.
+
+    Domains that are a business's own site (the brand's site, or a named competitor's site)
+    are excluded: "update your listing" advice only makes sense for directories and review sites.
+    """
     read_by_id = {row["answer_id"]: row for row in reading}
     ok = [r for r in records if r["status"] == "ok"]
     not_named = [r for r in ok if read_by_id.get(r["answer_id"], {}).get("brand_status") != "named"]
@@ -378,6 +473,8 @@ def cited_elsewhere_finding(records: list[dict], reading, brand: str, website: s
                 dom = dom[4:]
             if not dom:
                 continue
+            if classify_source_domain(dom, brand, website, competitor_names, category, place) != SITE_KIND_DIRECTORY:
+                continue  # a business's own website, not a directory to list on
             domain_answers.setdefault(dom, set()).add(r["answer_id"])
             urls = domain_urls.setdefault(dom, [])
             if url not in urls:
@@ -398,21 +495,23 @@ def cited_elsewhere_finding(records: list[dict], reading, brand: str, website: s
     return {
         "rule": "cited_elsewhere",
         "text": (
-            "AI answers that did not name you often cited " + "; ".join(parts) + ". "
-            "Checking or updating your listing on these sites may help."
+            "AI answers that did not name you often cited these directory or review sites: "
+            + "; ".join(parts) + ". Checking or updating your listing there may help."
         ),
         "evidence": evidence,
     }
 
 
 def build_fix_first(site_result: dict, records: list[dict], reading, brand: str,
-                    website: str | None) -> dict:
+                    website: str | None, *, competitor_names: list[str] | None = None,
+                    category: str | None = None, place: str | None = None) -> dict:
     """Combine site findings and cited_elsewhere, in the design-doc order."""
     checked = bool(site_result.get("checked"))
     findings: list[dict] = []
     if checked:
         findings.extend(site_result.get("findings") or [])
-    cited = cited_elsewhere_finding(records, reading, brand, website)
+    cited = cited_elsewhere_finding(records, reading, brand, website, competitor_names=competitor_names,
+                                    category=category, place=place)
     if cited:
         findings.append(cited)
     return {
@@ -733,11 +832,11 @@ def render_html(run: dict) -> str:
         w('<p class="empty">No other businesses were named in the checked lists.</p>')
     w("</section>")
 
-    # Sources cited by domain
+    # Websites AI cited (sources grouped by domain, with what kind of site each one is)
     w("<section>")
-    w("<h2>Sources cited by domain</h2>")
+    w("<h2>Websites AI cited</h2>")
     if stats["sources"]:
-        w('<table><thead><tr><th>Domain</th><th class="num">Times cited</th><th>Links</th></tr></thead><tbody>')
+        w('<table><thead><tr><th>Domain</th><th>Type</th><th class="num">Times cited</th><th>Links</th></tr></thead><tbody>')
         for s in stats["sources"]:
             links = []
             seen: set[str] = set()
@@ -751,8 +850,13 @@ def render_html(run: dict) -> str:
                     links.append(f'<a href="{_esc(href)}" target="_blank" rel="noopener noreferrer">{_esc(label)}</a>')
                 else:
                     links.append(_esc(label))
-            w(f'<tr><td>{_esc(s["domain"])}</td><td class="num">{s["count"]}</td><td>{" · ".join(links)}</td></tr>')
+            kind = s.get("kind") or SITE_KIND_DIRECTORY
+            w(f'<tr><td>{_esc(s["domain"])}</td><td>{_esc(kind)}</td>'
+              f'<td class="num">{s["count"]}</td><td>{" · ".join(links)}</td></tr>')
         w("</tbody></table>")
+        w('<p class="note">Type: "your site" is your own website; "a named business\'s site" is the website '
+          'of a business named in the answers; "directory / other" is everything else, such as directories '
+          "and review sites.</p>")
     else:
         w('<p class="empty">No sources were cited in the successful answers.</p>')
     w("</section>")
@@ -832,7 +936,11 @@ def run_scan(brand: str, category: str, city: str, website: str | None = None,
     place = f"{city}, {country}"
     reading = read_answers(ok_records, brand, aliases=[], domain=website, category=category, place=place)
     stats = summarise(records, reading, brand, website, category=category, place=place)
-    fix_first = build_fix_first(site_result, records, reading, brand, website)
+    fix_first = build_fix_first(
+        site_result, records, reading, brand, website,
+        competitor_names=[c["name"] for c in stats["competitors"]],
+        category=category, place=place,
+    )
 
     wall_ms = int(round((time.perf_counter() - started) * 1000))
     slug = slug or slugify(f"{brand} {city}")

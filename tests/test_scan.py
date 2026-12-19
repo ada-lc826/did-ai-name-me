@@ -158,6 +158,9 @@ def test_report_has_fix_first_rough_range_and_zero_wording(monkeypatch, tmp_path
     assert "Also worth checking" in html  # cited_elsewhere follows robots_blocked
     assert "<script>alert(1)</script>" not in html and "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     assert [f["rule"] for f in run["fix_first"]["findings"]] == ["robots_blocked", "cited_elsewhere"]
+    assert "<h2>Websites AI cited</h2>" in html
+    assert "directory / other" in html
+    assert "often cited these directory or review sites" in html
 
 
 def test_report_without_website_says_not_checked_and_uses_cited_elsewhere(monkeypatch, tmp_path):
@@ -212,6 +215,87 @@ def test_competitor_variants_with_place_words_merge_and_show_shorter_name():
     assert together[0]["name"] == "Together Dental"  # shorter name shown
     assert together[0]["answers"] == 3
     assert stats["competitors"][0]["name"] == "Together Dental"
+
+
+def test_cited_elsewhere_excludes_competitor_and_brand_sites():
+    from geo.scan import build_fix_first
+
+    records = [
+        record("a1", "claude", citations=[
+            {"url": "https://www.claphamsouthdental.co.uk/", "title": "CSD"},
+            {"url": "https://www.doctify.com/uk/dentist/x", "title": "Doctify"},
+            {"url": "https://brightsmile.example/", "title": "Our site"},
+        ]),
+        record("a2", "claude", citations=[
+            {"url": "https://www.yelp.co.uk/biz/x", "title": "Yelp"},
+            {"url": "https://claphamsouthdental.co.uk/about", "title": "CSD about"},
+        ]),
+    ]
+    reading = reading_of([
+        ("a1", ["Clapham South Dental Centre", "Doctify"], "not_named", None),
+        ("a2", ["Clapham South Dental Centre", "Yelp"], "not_named", None),
+    ])
+    brand, website = "Bright Smile Dental", "https://brightsmile.example"
+    stats = summarise(records, reading, brand=brand, website=website,
+                      category="dentists", place="Clapham, London")
+    comp_names = [c["name"] for c in stats["competitors"]]
+    assert comp_names == ["Clapham South Dental Centre"]
+
+    ff = build_fix_first({"checked": False, "reason": "no website was given", "findings": []}, records, reading,
+                         brand, website, competitor_names=comp_names, category="dentists", place="Clapham, London")
+    cited = [f for f in ff["findings"] if f["rule"] == "cited_elsewhere"]
+    assert len(cited) == 1
+    text = cited[0]["text"]
+    assert text.startswith("AI answers that did not name you often cited these directory or review sites: ")
+    assert text.endswith("Checking or updating your listing there may help.")
+    assert "doctify.com" in text and "yelp.co.uk" in text
+    assert "claphamsouthdental" not in text
+    assert "brightsmile.example" not in text
+    evidence = "\n".join(cited[0]["evidence"])
+    assert "doctify.com" in evidence and "yelp.co.uk" in evidence
+    assert "claphamsouthdental" not in evidence and "brightsmile.example" not in evidence
+
+
+def test_cited_elsewhere_omitted_when_only_business_sites_are_cited():
+    from geo.scan import build_fix_first
+
+    records = [record("a1", "claude", citations=[
+        {"url": "https://claphamsouthdental.co.uk/", "title": "Competitor site"},
+        {"url": "https://www.brightsmiledental.co.uk/", "title": "Brand site matched by name"},
+    ])]
+    reading = reading_of([("a1", ["Clapham South Dental Centre"], "not_named", None)])
+    brand = "Bright Smile Dental"
+    stats = summarise(records, reading, brand=brand, website=None,
+                      category="dentists", place="Clapham, London")
+    ff = build_fix_first({"checked": False, "reason": "no website was given", "findings": []}, records, reading,
+                         brand, None, competitor_names=[c["name"] for c in stats["competitors"]],
+                         category="dentists", place="Clapham, London")
+    assert ff["findings"] == []  # nothing left to suggest, so no cited_elsewhere finding at all
+
+
+def test_source_domain_labels():
+    from geo.scan import classify_source_domain
+
+    records = [record("a1", "claude", citations=[
+        {"url": "https://www.brightsmile.example/", "title": "ours"},
+        {"url": "https://claphamsouthdental.co.uk/", "title": "them"},
+        {"url": "https://www.doctify.com/uk/x", "title": "dir"},
+        {"url": "https://someblog.example/post", "title": "other"},
+    ])]
+    reading = reading_of([("a1", ["Clapham South Dental Centre", "Doctify"], "not_named", None)])
+    stats = summarise(records, reading, brand="Bright Smile Dental", website="https://brightsmile.example",
+                      category="dentists", place="Clapham, London")
+    kinds = {s["domain"]: s["kind"] for s in stats["sources"]}
+    assert kinds == {
+        "brightsmile.example": "your site",
+        "claphamsouthdental.co.uk": "a named business's site",
+        "doctify.com": "directory / other",
+        "someblog.example": "directory / other",
+    }
+    # Brand's own site is recognised by name even when no website was given.
+    assert classify_source_domain("brightsmiledental.co.uk", "Bright Smile Dental", None, []) == "your site"
+    assert classify_source_domain("claphamsouthdental.co.uk", "Bright Smile Dental", None,
+                                  ["Clapham South Dental Centre"], "dentists", "Clapham, London") == "a named business's site"
 
 
 def test_timed_out_answers_are_not_counted():

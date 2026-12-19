@@ -79,7 +79,7 @@ Uncertain: 1 (not counted)   Timed out: 1   Errors: 0
 Different results across engines: 2 of 2 questions
 Best rank: #1
 Fix first: [robots_blocked] Your robots.txt blocks OAI-SearchBot from crawling the site. Allowing OAI-SearchBot (and keeping OAI-SearchBot, PerplexityBot and Claude-SearchBot allowed) may help AI search engines read your pages. GPTBot rules do not matter here.
-Also worth checking: [cited_elsewhere] AI answers that did not name you often cited directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing on these sites may help.
+Also worth checking: [cited_elsewhere] AI answers that did not name you often cited these directory or review sites: directory.example (3 of 3 answers that did not name you); reviews.example (3 of 3 answers that did not name you). Checking or updating your listing there may help.
 Also worth checking: [no_structured_data] No LocalBusiness, Organization or Product structured data (JSON-LD) was found on your homepage. Adding JSON-LD that describes your business may help search engines and AI systems understand it.
 By engine:
   openai     asked 3, answered 3, named 2, uncertain 0, not named 1, best rank #1, timed out 0, errors 0
@@ -94,7 +94,7 @@ Report: reports/example.html
 Raw run: reports/example.json
 ```
 
-The report page has the headline "Named in X of N answers" (or "Not named in these N answers" when nobody named you), a rough range (95% Wilson interval) once there are at least 6 counted answers, a line on how many questions got different results across the two runs, a "Fix first" section, a matrix of questions (rows) by engines (columns) where each cell says Named #k / Not named / Uncertain / No answer and opens to the full answer with clickable citations, "Named instead of you", "Sources cited by domain", the Nebius badge only when Nebius did the reading, and a method note naming the engines actually used.
+The report page has the headline "Named in X of N answers" (or "Not named in these N answers" when nobody named you), a rough range (95% Wilson interval) once there are at least 6 counted answers, a line on how many questions got different results across the two runs, a "Fix first" section, a matrix of questions (rows) by engines (columns) where each cell says Named #k / Not named / Uncertain / No answer and opens to the full answer with clickable citations, "Named instead of you", "Websites AI cited" (each domain marked "your site", "a named business's site" or "directory / other"), the Nebius badge only when Nebius did the reading, and a method note naming the engines actually used.
 
 ### "Fix first" checks
 
@@ -103,7 +103,7 @@ If you give a website, the scan also fetches your homepage and `/robots.txt` in 
 1. `robots_blocked` — `robots.txt` blocks `/` for OAI-SearchBot, PerplexityBot or Claude-SearchBot (also via `User-agent: *` when a bot has no group of its own). A GPTBot-only block is not flagged: it is mainly a training crawler.
 2. `thin_html` — the homepage has under about 100 words of visible text (scripts and styles stripped), which often means the content is rendered by JavaScript.
 3. `no_what_where` — the homepage text mentions neither your category (singular or plural) nor the city/area.
-4. `cited_elsewhere` — domains cited in answers that did not name you, top 3, with the URLs as evidence. This one comes from the scan itself and is also used when no website is given or it cannot be fetched (the report then says "We did not check your website").
+4. `cited_elsewhere` — directory or review sites cited in answers that did not name you, top 3, with the URLs as evidence. A business's own website (yours, or a named competitor's) is never suggested here. This one comes from the scan itself and is also used when no website is given or it cannot be fetched (the report then says "We did not check your website").
 5. `no_structured_data` — no JSON-LD with `LocalBusiness` (or a subtype such as `Dentist`), `Organization` or `Product`.
 
 Each finding says what "may help"; nothing promises a ranking change.
