@@ -91,3 +91,33 @@ written with Claude Code connected to Fireworks Nexus (Nexus Auto, open-weight m
 commits. Also state it is entered in Merry Shipmas, the Imperial AI Agents Buildathon and the Fireworks
 Ultra-fast Buildathon from the same codebase.
 ```
+
+## 第 7 步：深度扫描、历史对比、可直接粘贴的修复
+
+```text
+Step 7: three features that need no new API keys. Read geo/scan.py, geo/web.py, geo/sitecheck.py and the tests first. Keep the existing look: reuse THEME_CSS / REPORT_CSS classes and add only small CSS for new parts. Do not change the wording of existing honesty notes.
+
+A. Deeper scan (Claude only is fine)
+- Add a depth option: "quick" (current behaviour, unchanged: 3 questions, 6 answers) and "deep": 5 unbranded questions x 3 runs = 15 answers. Add two more question templates in the same style as the existing three (no brand name, do not ask for a list of names), e.g. one about a specific need ("I need {category} in {city} that take new patients/customers. Who should I contact?" - keep it category-neutral) and one comparison question.
+- CLI: --depth quick|deep (default quick). Web form: a radio group "Quick: 6 answers, about 15 seconds" (default) and "Deeper: 15 answers, about 40 seconds, costs more API credit".
+- Run at most 6 engine calls at a time. Overall time budget for deep: 75 s; answers not back by then count as timed out, as now.
+- A deep scan counts as 2 against the per-start scan limit in geo/web.py. Update the button's waiting text to match the chosen depth.
+- The report must say which depth was used and how many answers. All existing wording about small samples stays; for deep, say "15 answers is still a small sample".
+
+B. History: compare with the previous scan
+- Each run is also saved to reports/history/<slug>/<UTC timestamp>.json (reports/ is already git-ignored except example.*; keep it that way and make sure history is ignored too).
+- When rendering, load earlier runs for the same brand + category + city (same slug). Add a section "Previous scans" after the result card: a small table with date, depth, "named X of N", best position. Show at most the last 5.
+- Above the table, one sentence comparing this run with the most recent earlier one. Be honest about noise: compute the 95% Wilson interval for both; if the intervals overlap, say "No clear change: X of N then, Y of M now. With samples this small, a difference like this can be chance." Only if they do not overlap say "Named more often" / "Named less often" with both counts. Never say the fix worked.
+- If there is no earlier run, show nothing (no empty section).
+- The fictional example (scripts/make_example.py) should include one fictional earlier run so the section is visible in reports/example.html. Do not read real history when building the example.
+
+C. Paste-ready fixes
+- For the finding no_structured_data: add a "Copy and adapt" block with a JSON-LD LocalBusiness snippet inside a <script type="application/ld+json"> wrapper, filled with the brand name, the website URL and the area the user typed. Use clearly marked placeholders such as "REPLACE: street address" and "REPLACE: phone" for anything we do not know. Never invent an address, phone, rating or opening hours. Build it with json.dumps and HTML-escape it for display.
+- For robots_blocked: show the exact blocking lines we found (already in evidence) and the lines to use instead so the named AI search crawlers are allowed, with a note that this only covers search crawlers and that the owner decides.
+- For thin_html and no_what_where: one short concrete example sentence built from the inputs, e.g. "<brand> is a <singular or plural category> in <city>." marked as an example to adapt.
+- Each block is a <pre> with a small "Copy" button (navigator.clipboard, inline script, no external files; the page must still work with scripts off). Add the same note as elsewhere: these may help; no promise.
+
+Tests: add tests for the deep plan (15 answers, 5 questions, concurrency cap respected with a fake engine), the scan-limit accounting, history save/load and the three comparison sentences (overlap, more, less), no section when there is no history, the JSON-LD snippet (valid JSON, contains the brand, contains REPLACE placeholders, HTML-escaped when a brand contains < or "), and the web form's depth field validation (unknown value -> 400).
+Run uv run pytest, regenerate the example with scripts/make_example.py, update README (features, cost note: a deep scan is about 2.5x the API cost of a quick one, limits). Do not run a live scan. Do not push. Commit with message
+"feat: deeper scan, history comparison, paste-ready fixes [built via Nexus]".
+```
